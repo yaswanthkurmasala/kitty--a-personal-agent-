@@ -1,15 +1,34 @@
-import { validateCoreConfig } from "./config.js";
+import http from "node:http";
+import { config, validateCoreConfig } from "./config.js";
 import { initDatabase } from "./db/index.js";
 import { startScheduler } from "./scheduler/jobs.js";
 import { startTelegramBot } from "./telegram/bot.js";
 import { startWhatsAppClient } from "./whatsapp/client.js";
 import { handleIncomingMessage } from "./whatsapp/handler.js";
 
+function startHealthServer(): void {
+  if (config.whatsappProvider === "cloud") return;
+  const port = Number(process.env.PORT) || 7860;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/health" || req.url === "/") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", agent: "Kitty" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+  });
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`[Health] HTTP server listening on port ${port}`);
+  });
+}
+
 async function main(): Promise<void> {
   console.log("Starting WhatsApp AI Agent...");
   validateCoreConfig();
   initDatabase();
 
+  startHealthServer();
   await startWhatsAppClient(handleIncomingMessage);
   startTelegramBot(handleIncomingMessage);
   startScheduler();
