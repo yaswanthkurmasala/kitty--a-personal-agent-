@@ -19,7 +19,7 @@ async function generateWithRetry(
 ) {
   const ai = getAi();
   const fallbackModels = Array.from(
-    new Set([params.model, config.geminiModel, "gemini-2.5-flash-lite", "gemini-2.0-flash"])
+    new Set([params.model, config.geminiModel, "gemini-3.5-flash-lite", "gemini-3-flash-preview"])
   );
 
   let lastErr: unknown;
@@ -36,10 +36,15 @@ async function generateWithRetry(
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
+        const isModelUnavailable = /404|NOT_FOUND|no longer available/i.test(msg);
         const isTransient =
           /429|503|UNAVAILABLE|rate|quota|overloaded|high demand|fetch failed|ECONNRESET|timed out/i.test(
             msg
           );
+        if (isModelUnavailable) {
+          console.warn(`[Gemini] Model ${model} not available, trying next fallback...`);
+          break;
+        }
         if (!isTransient) throw err;
         if (attempt < maxAttemptsPerModel) {
           await new Promise((r) => setTimeout(r, attempt * 1000));
