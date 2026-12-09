@@ -15,24 +15,38 @@ function getAi(): GoogleGenAI {
 
 async function generateWithRetry(
   params: Parameters<GoogleGenAI["models"]["generateContent"]>[0],
-  maxAttempts = 3
+  maxAttemptsPerModel = 2
 ) {
   const ai = getAi();
+  const fallbackModels = Array.from(
+    new Set([params.model, config.geminiModel, "gemini-2.5-flash-lite", "gemini-2.0-flash"])
+  );
+
   let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error("Gemini API request timed out after 35s")), 35_000)
-      );
-      return await Promise.race([ai.models.generateContent(params), timeoutPromise]);
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = /429|503|rate|quota|overloaded|fetch failed|ECONNRESET|timed out/i.test(
-        msg
-      );
-      if (!isTransient || attempt === maxAttempts) throw err;
-      await new Promise((r) => setTimeout(r, attempt * 1500));
+  for (const model of fallbackModels) {
+    for (let attempt = 1; attempt <= maxAttemptsPerModel; attempt++) {
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Gemini API request timed out after 35s")), 35_000)
+        );
+        return await Promise.race([
+          ai.models.generateContent({ ...params, model }),
+          timeoutPromise,
+        ]);
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransient =
+          /429|503|UNAVAILABLE|rate|quota|overloaded|high demand|fetch failed|ECONNRESET|timed out/i.test(
+            msg
+          );
+        if (!isTransient) throw err;
+        if (attempt < maxAttemptsPerModel) {
+          await new Promise((r) => setTimeout(r, attempt * 1000));
+        } else {
+          console.warn(`[Gemini] Model ${model} unavailable, trying next fallback...`);
+        }
+      }
     }
   }
   throw lastErr;
