@@ -2,8 +2,11 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Pool } from "pg";
+import { Pool, types } from "pg";
 import { config } from "../config.js";
+
+// Parse Postgres BIGINT (int8, OID 20) as JS number to match SQLite & TS interfaces.
+types.setTypeParser(20, (val: string) => Number(val));
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -149,11 +152,23 @@ export interface FoodLog {
 export async function initDatabase(): Promise<void> {
   if (usePostgres()) {
     if (pgPool) return;
-    pgPool = new Pool({
+    const pool = new Pool({
       connectionString: process.env.DATABASE_URL,
       ssl: { rejectUnauthorized: false },
+      max: 5,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
     });
-    await pgPool.query("SELECT 1");
+    pool.on("error", (err) => {
+      console.error("[DB] Unexpected Postgres pool error:", err.message);
+    });
+    try {
+      await pool.query("SELECT 1");
+    } catch (err) {
+      await pool.end().catch(() => {});
+      throw err;
+    }
+    pgPool = pool;
     console.log("[DB] Connected to Supabase Postgres.");
     return;
   }
@@ -184,6 +199,32 @@ export async function initDatabase(): Promise<void> {
 
   sqliteDb.exec(schema);
 
+  // Migrate legacy reminders table whose CHECK constraint lacked 'done'
+  const remTable = sqliteDb
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='reminders'")
+    .get() as { sql?: string } | undefined;
+  if (remTable?.sql && !remTable.sql.includes("'done'")) {
+    sqliteDb.exec(`
+      BEGIN;
+      CREATE TABLE reminders_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL DEFAULT 'owner',
+        title TEXT NOT NULL,
+        remind_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'done', 'cancelled')),
+        source TEXT NOT NULL DEFAULT 'chat',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO reminders_new (id, user_id, title, remind_at, status, source, created_at)
+        SELECT id, user_id, title, remind_at, status, source, created_at FROM reminders;
+      DROP TABLE reminders;
+      ALTER TABLE reminders_new RENAME TO reminders;
+      CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (status, remind_at);
+      CREATE INDEX IF NOT EXISTS idx_reminders_user ON reminders (user_id, status);
+      COMMIT;
+    `);
+  }
+
   const expCols = sqliteDb.prepare("PRAGMA table_info(expenses)").all() as Array<{ name: string }>;
   if (expCols.length > 0 && !expCols.some((c) => c.name === "tx_type")) {
     sqliteDb.exec("ALTER TABLE expenses ADD COLUMN tx_type TEXT NOT NULL DEFAULT 'debit';");
@@ -208,14 +249,27 @@ export async function initDatabase(): Promise<void> {
   console.log("[DB] Connected to local SQLite.");
 }
 
+export async function closeDatabase(): Promise<void> {
+  if (pgPool) {
+    const pool = pgPool;
+    pgPool = null;
+    await pool.end();
+  }
+  if (sqliteDb) {
+    sqliteDb.close();
+    sqliteDb = null;
+  }
+}
+
 export async function touchUser(userId: string, name?: string): Promise<void> {
+  const nowIso = new Date().toISOString();
   await execute(
-    `INSERT INTO users (user_id, name, last_active_at)
-     VALUES (?, ?, CURRENT_TIMESTAMP)
+    `INSERT INTO users (user_id, name, created_at, last_active_at)
+     VALUES (?, ?, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
        name = COALESCE(excluded.name, users.name),
-       last_active_at = CURRENT_TIMESTAMP`,
-    [userId, name ?? null]
+       last_active_at = excluded.last_active_at`,
+    [userId, name ?? null, nowIso, nowIso]
   );
 }
 
@@ -226,10 +280,11 @@ export async function addMessage(
   role: "user" | "model",
   content: string
 ): Promise<void> {
-  await execute("INSERT INTO messages (user_id, role, content) VALUES (?, ?, ?)", [
+  await execute("INSERT INTO messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)", [
     userId,
     role,
     content,
+    new Date().toISOString(),
   ]);
 }
 
@@ -254,8 +309,8 @@ export async function createReminder(
   source = "chat"
 ): Promise<Reminder> {
   const res = await execute(
-    "INSERT INTO reminders (user_id, title, remind_at, source) VALUES (?, ?, ?, ?) RETURNING id",
-    [userId, title, remindAtIso, source]
+    "INSERT INTO reminders (user_id, title, remind_at, source, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+    [userId, title, remindAtIso, source, new Date().toISOString()]
   );
   return (await queryOne<Reminder>("SELECT * FROM reminders WHERE id = ?", [res.lastId]))!;
 }
@@ -321,11 +376,12 @@ export async function upsertPreference(
   key: string,
   instruction: string
 ): Promise<Preference> {
+  const nowIso = new Date().toISOString();
   await execute(
     `INSERT INTO preferences (user_id, key, instruction, updated_at)
-     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(user_id, key) DO UPDATE SET instruction = excluded.instruction, updated_at = CURRENT_TIMESTAMP`,
-    [userId, key, instruction]
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, key) DO UPDATE SET instruction = excluded.instruction, updated_at = excluded.updated_at`,
+    [userId, key, instruction, nowIso]
   );
   return (await queryOne<Preference>(
     "SELECT * FROM preferences WHERE user_id = ? AND key = ?",
@@ -392,9 +448,10 @@ export async function recordExpense(params: {
   source?: string;
   occurredAt?: string;
 }): Promise<Expense> {
+  const nowIso = new Date().toISOString();
   const res = await execute(
-    `INSERT INTO expenses (user_id, gmail_id, tx_type, amount, currency, merchant, category, source, occurred_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+    `INSERT INTO expenses (user_id, gmail_id, tx_type, amount, currency, merchant, category, source, occurred_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(user_id, gmail_id) DO NOTHING RETURNING id`,
     [
       params.userId,
@@ -405,7 +462,8 @@ export async function recordExpense(params: {
       params.merchant,
       params.category || "general",
       params.source || "chat",
-      params.occurredAt ?? null,
+      params.occurredAt || nowIso,
+      nowIso,
     ]
   );
   if (params.gmailId && res.changes === 0) {
@@ -461,11 +519,12 @@ export async function saveVaultNote(
   title: string,
   content: string
 ): Promise<VaultNote> {
+  const nowIso = new Date().toISOString();
   await execute(
     `INSERT INTO vault_notes (user_id, title, content, updated_at)
-     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(user_id, title) DO UPDATE SET content = excluded.content, updated_at = CURRENT_TIMESTAMP`,
-    [userId, title.trim(), content.trim()]
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, title) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at`,
+    [userId, title.trim(), content.trim(), nowIso]
   );
   return (await queryOne<VaultNote>(
     "SELECT * FROM vault_notes WHERE user_id = ? AND title = ?",
@@ -482,7 +541,7 @@ export async function searchVaultNotes(userId: string, query?: string): Promise<
   }
   const like = `%${query.trim()}%`;
   return queryAll<VaultNote>(
-    "SELECT * FROM vault_notes WHERE user_id = ? AND (title LIKE ? OR content LIKE ?) ORDER BY updated_at DESC LIMIT 10",
+    "SELECT * FROM vault_notes WHERE user_id = ? AND (LOWER(title) LIKE LOWER(?) OR LOWER(content) LIKE LOWER(?)) ORDER BY updated_at DESC LIMIT 10",
     [userId, like, like]
   );
 }
@@ -620,8 +679,8 @@ export async function logFood(params: {
   fatG?: number;
 }): Promise<FoodLog> {
   const res = await execute(
-    `INSERT INTO food_logs (user_id, meal_type, items, calories_est, protein_g, carbs_g, fat_g)
-     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    `INSERT INTO food_logs (user_id, meal_type, items, calories_est, protein_g, carbs_g, fat_g, logged_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     [
       params.userId,
       params.mealType || "snack",
@@ -630,6 +689,7 @@ export async function logFood(params: {
       params.proteinG ?? null,
       params.carbsG ?? null,
       params.fatG ?? null,
+      new Date().toISOString(),
     ]
   );
   return (await queryOne<FoodLog>("SELECT * FROM food_logs WHERE id = ?", [res.lastId]))!;

@@ -232,7 +232,10 @@ export async function generateExpenseDashboardPdf(params: {
       for (const tx of params.transactions.slice(0, 35)) {
         if (doc.y > 760) doc.addPage();
         const rowY = doc.y;
-        const dateStr = new Date(tx.occurred_at).toISOString().slice(0, 10);
+        const parsedDate = new Date(tx.occurred_at);
+        const dateStr = Number.isNaN(parsedDate.getTime())
+          ? String(tx.occurred_at ?? "").slice(0, 10)
+          : parsedDate.toISOString().slice(0, 10);
         const isCredit = tx.tx_type === "credit";
         const merchant = tx.merchant.length > 28 ? `${tx.merchant.slice(0, 27)}…` : tx.merchant;
 

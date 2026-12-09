@@ -18,7 +18,36 @@ import {
 
 let sock: WASocket | null = null;
 let isWhatsAppReady = false;
+let isWhatsAppStopping = false;
+let pairingCodeRequested = false;
+let pairingRateLimitedUntil = 0;
+let reconnectAttempts = 0;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const sentMessageIds = new Set<string>();
+
+function trackSentMessageId(id?: string | null): void {
+  if (!id) return;
+  sentMessageIds.add(id);
+  if (sentMessageIds.size > 500) {
+    const first = sentMessageIds.values().next().value;
+    if (first) sentMessageIds.delete(first);
+  }
+}
+
+export function stopWhatsAppClient(): void {
+  isWhatsAppStopping = true;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  try {
+    sock?.end(undefined);
+  } catch {
+    // ignore close errors during shutdown
+  }
+  sock = null;
+  isWhatsAppReady = false;
+}
 
 export function isBotSentMessage(id?: string | null): boolean {
   if (!id) return false;
@@ -46,13 +75,7 @@ export async function sendWhatsAppMessage(text: string, targetUserId?: string): 
 
   try {
     const sent = await sock.sendMessage(target, { text });
-    if (sent?.key?.id) {
-      sentMessageIds.add(sent.key.id);
-      if (sentMessageIds.size > 500) {
-        const first = sentMessageIds.values().next().value;
-        if (first) sentMessageIds.delete(first);
-      }
-    }
+    trackSentMessageId(sent?.key?.id);
   } catch (err) {
     console.warn("[WhatsApp] Failed to send message:", err instanceof Error ? err.message : err);
   }
@@ -83,9 +106,7 @@ export async function sendWhatsAppDocument(
     fileName,
     caption,
   });
-  if (sent?.key?.id) {
-    sentMessageIds.add(sent.key.id);
-  }
+  trackSentMessageId(sent?.key?.id);
 }
 
 export async function sendReminderCard(
@@ -143,6 +164,13 @@ export type IncomingMessageCallback = (
 ) => Promise<string>;
 
 export async function startWhatsAppClient(onMessage: IncomingMessageCallback): Promise<void> {
+  if ((process.env.WHATSAPP_PROVIDER || "").toLowerCase() === "none") {
+    console.log("[WhatsApp] Disabled (WHATSAPP_PROVIDER=none).");
+    return;
+  }
+
+  isWhatsAppStopping = false;
+
   if (config.whatsappProvider === "cloud") {
     startCloudWebhookServer(async (userId, text, userName) => {
       return onMessage(userId, text, undefined, userName);
@@ -162,24 +190,27 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
 
   sock.ev.on("creds.update", saveCreds);
 
-  let pairingCodeRequested = false;
-
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      if (config.usePairingCode && !state.creds.registered && !pairingCodeRequested) {
-        pairingCodeRequested = true;
-        try {
-          const code = await sock!.requestPairingCode(config.ownerPhone);
-          const formatted = code.match(/.{1,4}/g)?.join("-") ?? code;
-          console.log(`\n[WhatsApp] Pairing Code for +${config.ownerPhone}: ${formatted}`);
-          console.log(
-            "[WhatsApp] Open WhatsApp -> Linked Devices -> Link a Device -> Link with phone number instead\n"
-          );
-        } catch (err) {
-          console.error("[WhatsApp] Failed to request pairing code:", err);
-          pairingCodeRequested = false;
+      if (config.usePairingCode && !state.creds.registered) {
+        if (!pairingCodeRequested && Date.now() >= pairingRateLimitedUntil) {
+          pairingCodeRequested = true;
+          try {
+            const code = await sock!.requestPairingCode(config.ownerPhone);
+            const formatted = code.match(/.{1,4}/g)?.join("-") ?? code;
+            console.log(`\n[WhatsApp] Pairing Code for +${config.ownerPhone}: ${formatted}`);
+            console.log(
+              "[WhatsApp] Open WhatsApp -> Linked Devices -> Link a Device -> Link with phone number instead\n"
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.error("[WhatsApp] Failed to request pairing code:", err);
+            pairingCodeRequested = false;
+            // Back off 5 minutes on rate limit (429) so we don't spam pairing requests
+            pairingRateLimitedUntil = Date.now() + (/429|rate/i.test(msg) ? 5 * 60_000 : 30_000);
+          }
         }
       } else if (!config.usePairingCode) {
         console.log("\n[WhatsApp] Scan this QR code with WhatsApp (Linked Devices):\n");
@@ -189,6 +220,8 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
 
     if (connection === "open") {
       isWhatsAppReady = true;
+      reconnectAttempts = 0;
+      pairingCodeRequested = false;
       console.log(
         `[WhatsApp] Connected and ready! (mode=${config.publicMode ? "PUBLIC" : "OWNER-ONLY"})`
       );
@@ -197,6 +230,8 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
     if (connection === "close") {
       isWhatsAppReady = false;
       sock = null;
+      if (isWhatsAppStopping) return;
+
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })
         ?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
@@ -204,9 +239,18 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
         `[WhatsApp] Connection closed (status=${statusCode}). Reconnecting=${shouldReconnect}`
       );
       if (shouldReconnect) {
-        setTimeout(() => {
-          void startWhatsAppClient(onMessage);
-        }, 3000);
+        const delayMs =
+          statusCode === 429
+            ? 5 * 60_000
+            : Math.min(60_000, 3000 * Math.pow(2, reconnectAttempts));
+        reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          void startWhatsAppClient(onMessage).catch((err) =>
+            console.error("[WhatsApp] Reconnect error:", err)
+          );
+        }, delayMs);
       } else {
         console.log("[WhatsApp] Logged out. Delete auth_info/ and restart to re-link.");
       }
@@ -261,15 +305,15 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
       const audioMsg = msg.message?.audioMessage;
       const imageMsg = msg.message?.imageMessage;
       const docMsg = msg.message?.documentMessage;
+      const locMsg = msg.message?.locationMessage;
       const isSupportedDoc =
         docMsg && (docMsg.mimetype === "application/pdf" || docMsg.mimetype?.startsWith("text/"));
 
-      if (!text.trim() && !audioMsg && !imageMsg && !isSupportedDoc) continue;
+      if (!text.trim() && !audioMsg && !imageMsg && !isSupportedDoc && !locMsg) continue;
 
       const userId = keyAny.remoteJidAlt || remoteJid;
       const userName = msg.pushName ?? undefined;
 
-      const locMsg = msg.message?.locationMessage;
       if (locMsg?.degreesLatitude != null && locMsg?.degreesLongitude != null) {
         const latitude = locMsg.degreesLatitude;
         const longitude = locMsg.degreesLongitude;

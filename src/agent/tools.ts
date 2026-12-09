@@ -611,14 +611,18 @@ export async function executeTool(
 ): Promise<unknown> {
   switch (name) {
     case "set_reminder": {
-      const title = String(args.title ?? "");
-      const remindAtIso = new Date(String(args.remind_at_iso ?? "")).toISOString();
-      const reminder = createReminder(userId, title, remindAtIso, "chat");
+      const title = String(args.title ?? "").trim();
+      const parsedDate = new Date(String(args.remind_at_iso ?? ""));
+      if (!title || Number.isNaN(parsedDate.getTime())) {
+        return { success: false, error: "Invalid reminder title or date/time." };
+      }
+      const remindAtIso = parsedDate.toISOString();
+      const reminder = await createReminder(userId, title, remindAtIso, "chat");
       return { success: true, reminder };
     }
 
     case "list_reminders": {
-      return { reminders: listPendingReminders(userId) };
+      return { reminders: await listPendingReminders(userId) };
     }
 
     case "complete_reminder": {
@@ -631,7 +635,11 @@ export async function executeTool(
     case "snooze_reminder": {
       const targetId = args.id ? Number(args.id) : (await getLastSentReminder(userId))?.id;
       if (!targetId) return { success: false, error: "No recent reminder found to snooze." };
-      const newIso = new Date(String(args.new_remind_at_iso ?? "")).toISOString();
+      const parsedDate = new Date(String(args.new_remind_at_iso ?? ""));
+      if (Number.isNaN(parsedDate.getTime())) {
+        return { success: false, error: "Invalid snooze date/time." };
+      }
+      const newIso = parsedDate.toISOString();
       const updated = await snoozeReminder(targetId, userId, newIso);
       return updated ? { success: true, reminder: updated } : { success: false };
     }
@@ -652,10 +660,14 @@ export async function executeTool(
     }
 
     case "log_expense": {
+      const amount = Number(args.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return { success: false, error: "Amount must be a positive number." };
+      }
       const expense = await recordExpense({
         userId,
         txType: args.tx_type === "credit" ? "credit" : "debit",
-        amount: Number(args.amount),
+        amount,
         currency: args.currency ? String(args.currency) : "INR",
         merchant: String(args.merchant),
         category: args.category ? String(args.category) : "general",
@@ -720,22 +732,22 @@ export async function executeTool(
     }
 
     case "save_note": {
-      const note = saveVaultNote(userId, String(args.title), String(args.content));
+      const note = await saveVaultNote(userId, String(args.title), String(args.content));
       return { success: true, note };
     }
 
     case "search_notes": {
-      const notes = searchVaultNotes(userId, args.query ? String(args.query) : undefined);
+      const notes = await searchVaultNotes(userId, args.query ? String(args.query) : undefined);
       return { notes };
     }
 
     case "delete_note": {
-      const ok = deleteVaultNote(userId, String(args.title));
+      const ok = await deleteVaultNote(userId, String(args.title));
       return { success: ok };
     }
 
     case "create_habit": {
-      const habit = upsertHabit(userId, String(args.name), String(args.reminder_time));
+      const habit = await upsertHabit(userId, String(args.name), String(args.reminder_time));
       return { success: true, habit };
     }
 
@@ -756,7 +768,7 @@ export async function executeTool(
         amount: Number(args.amount),
         currency: args.currency ? String(args.currency) : "INR",
         dayOfMonth: Number(args.day_of_month),
-        remindDaysBefore: args.remind_days_before ? Number(args.remind_days_before) : 2,
+        remindDaysBefore: args.remind_days_before != null ? Number(args.remind_days_before) : 2,
       });
       return { success: true, bill };
     }
@@ -790,14 +802,14 @@ export async function executeTool(
     }
 
     case "log_food": {
-      const entry = logFood({
+      const entry = await logFood({
         userId,
         mealType: args.meal_type ? String(args.meal_type) : "snack",
         items: String(args.items),
-        caloriesEst: args.calories_est ? Number(args.calories_est) : undefined,
-        proteinG: args.protein_g ? Number(args.protein_g) : undefined,
-        carbsG: args.carbs_g ? Number(args.carbs_g) : undefined,
-        fatG: args.fat_g ? Number(args.fat_g) : undefined,
+        caloriesEst: args.calories_est != null ? Number(args.calories_est) : undefined,
+        proteinG: args.protein_g != null ? Number(args.protein_g) : undefined,
+        carbsG: args.carbs_g != null ? Number(args.carbs_g) : undefined,
+        fatG: args.fat_g != null ? Number(args.fat_g) : undefined,
       });
       return { success: true, entry };
     }
@@ -1158,6 +1170,9 @@ export async function executeTool(
       if (!isOwnerUser(userId) && config.publicMode) {
         return { error: "Gmail access is only enabled for the workspace owner." };
       }
+      if (!isGoogleConfigured()) {
+        return { error: "Gmail is not configured yet. See docs/SETUP_GUIDE.md." };
+      }
       await markEmailAsRead(String(args.gmail_id));
       return { success: true };
     }
@@ -1165,6 +1180,9 @@ export async function executeTool(
     case "archive_email": {
       if (!isOwnerUser(userId) && config.publicMode) {
         return { error: "Gmail access is only enabled for the workspace owner." };
+      }
+      if (!isGoogleConfigured()) {
+        return { error: "Gmail is not configured yet. See docs/SETUP_GUIDE.md." };
       }
       await archiveEmail(String(args.gmail_id));
       return { success: true };

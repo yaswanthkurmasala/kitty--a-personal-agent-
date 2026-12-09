@@ -3,11 +3,14 @@ import http from "node:http";
 
 dns.setDefaultResultOrder("ipv4first");
 import { config, validateCoreConfig } from "./config.js";
-import { initDatabase } from "./db/index.js";
+import { closeDatabase, initDatabase } from "./db/index.js";
 import { startScheduler } from "./scheduler/jobs.js";
 import { startTelegramBot, stopTelegramBot } from "./telegram/bot.js";
-import { startWhatsAppClient } from "./whatsapp/client.js";
+import { startWhatsAppClient, stopWhatsAppClient } from "./whatsapp/client.js";
+import { stopCloudWebhookServer } from "./whatsapp/cloudApi.js";
 import { handleIncomingMessage } from "./whatsapp/handler.js";
+
+let healthServer: http.Server | null = null;
 
 function startHealthServer(): void {
   if (config.whatsappProvider === "cloud") return;
@@ -21,6 +24,7 @@ function startHealthServer(): void {
     res.writeHead(404);
     res.end("Not found");
   });
+  healthServer = server;
   server.listen(port, "0.0.0.0", () => {
     console.log(`[Health] HTTP server listening on port ${port}`);
   });
@@ -29,24 +33,28 @@ function startHealthServer(): void {
 async function main(): Promise<void> {
   console.log("Starting WhatsApp AI Agent...");
   validateCoreConfig();
+  startHealthServer();
   await initDatabase();
 
-  startHealthServer();
-  await startWhatsAppClient(handleIncomingMessage);
+  await startWhatsAppClient(handleIncomingMessage).catch((err) => {
+    console.error("[WhatsApp] Startup failed (continuing with other channels):", err);
+  });
   startTelegramBot(handleIncomingMessage);
   startScheduler();
 }
 
-process.on("SIGTERM", () => {
-  console.log("[Process] SIGTERM received, shutting down Telegram polling cleanly...");
+async function shutdown(signal: string): Promise<void> {
+  console.log(`[Process] ${signal} received, shutting down cleanly...`);
   stopTelegramBot();
-  setTimeout(() => process.exit(0), 500);
-});
+  stopWhatsAppClient();
+  stopCloudWebhookServer();
+  healthServer?.close();
+  await closeDatabase().catch((err) => console.error("[DB] Close error:", err));
+  setTimeout(() => process.exit(0), 250);
+}
 
-process.on("SIGINT", () => {
-  stopTelegramBot();
-  process.exit(0);
-});
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
 
 process.on("unhandledRejection", (reason) => {
   console.error("[Process] Unhandled promise rejection (kept alive):", reason);

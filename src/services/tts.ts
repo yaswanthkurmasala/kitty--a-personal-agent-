@@ -36,19 +36,28 @@ export async function synthesizeVoiceReply(text: string): Promise<Buffer | null>
   try {
     const ai = getAi();
     const cleanText = text.replace(/[*_`#]/g, "").slice(0, 1200);
-    const res = await ai.models.generateContent({
-      model: "gemini-2.5-flash-preview-tts",
-      contents: cleanText,
-      config: {
-        responseModalities: ["AUDIO"],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: {
-              voiceName: "Aoede",
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("TTS request timed out after 20s")), 20_000);
+    });
+    const res = await Promise.race([
+      ai.models.generateContent({
+        model: "gemini-2.5-flash-preview-tts",
+        contents: cleanText,
+        config: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: "Aoede",
+              },
             },
           },
         },
-      },
+      }),
+      timeoutPromise,
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
     });
 
     const parts = res.candidates?.[0]?.content?.parts ?? [];

@@ -148,9 +148,11 @@ export async function createGmailDraft(params: {
   }
 
   const gmail = google.gmail({ version: "v1", auth });
+  const safeTo = params.to.replace(/[\r\n]+/g, " ").trim();
+  const safeSubject = params.subject.replace(/[\r\n]+/g, " ").trim();
   const rawLines = [
-    `To: ${params.to}`,
-    `Subject: ${params.subject}`,
+    `To: ${safeTo}`,
+    `Subject: ${safeSubject}`,
     "Content-Type: text/plain; charset=utf-8",
     "",
     params.body,
@@ -186,9 +188,11 @@ export async function sendEmail(params: {
   }
 
   const gmail = google.gmail({ version: "v1", auth });
+  const safeTo = params.to.replace(/[\r\n]+/g, " ").trim();
+  const safeSubject = params.subject.replace(/[\r\n]+/g, " ").trim();
   const rawLines = [
-    `To: ${params.to}`,
-    `Subject: ${params.subject}`,
+    `To: ${safeTo}`,
+    `Subject: ${safeSubject}`,
     "Content-Type: text/plain; charset=utf-8",
     "",
     params.body,

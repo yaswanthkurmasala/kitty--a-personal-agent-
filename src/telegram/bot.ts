@@ -8,12 +8,20 @@ function tgApiUrl(method: string): string {
   return `https://api.telegram.org/bot${config.telegramBotToken}/${method}`;
 }
 
-async function callTelegram(method: string, body: Record<string, unknown>): Promise<any> {
+async function callTelegram(
+  method: string,
+  body: Record<string, unknown>,
+  externalSignal?: AbortSignal
+): Promise<any> {
+  const timeoutSignal = AbortSignal.timeout(35_000);
+  const signal = externalSignal
+    ? AbortSignal.any([timeoutSignal, externalSignal])
+    : timeoutSignal;
   const res = await fetch(tgApiUrl(method), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(35_000),
+    signal,
   });
   const json = (await res.json()) as { ok: boolean; result?: any; description?: string };
   if (!json.ok) {
@@ -113,9 +121,14 @@ export async function sendTelegramDocument(
     new Blob([new Uint8Array(fileBuffer)], { type: mimeType }),
     fileName
   );
-  const res = await fetch(tgApiUrl("sendDocument"), { method: "POST", body: form });
-  if (!res.ok) {
-    throw new Error(`Telegram sendDocument failed: ${res.status}`);
+  const res = await fetch(tgApiUrl("sendDocument"), {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(30_000),
+  });
+  const json = (await res.json().catch(() => null)) as { ok?: boolean; description?: string } | null;
+  if (!res.ok || (json && !json.ok)) {
+    throw new Error(`Telegram sendDocument failed: ${json?.description || res.status}`);
   }
 }
 
@@ -131,12 +144,18 @@ export async function sendTelegramHabitCard(
     "",
     "Ready to mark it done for today?",
   ].join("\n");
+  const prefix = "Completed habit ";
+  const maxHabitBytes = 64 - Buffer.byteLength(prefix, "utf8");
+  let safeHabit = habitName;
+  while (Buffer.byteLength(safeHabit, "utf8") > maxHabitBytes) {
+    safeHabit = safeHabit.slice(0, -1);
+  }
   await callTelegram("sendMessage", {
     chat_id: chatId,
     text: markdownToTelegramHtml(text),
     parse_mode: "HTML",
     reply_markup: {
-      inline_keyboard: [[{ text: `Done (${habitName})`, callback_data: `Completed habit ${habitName}` }]],
+      inline_keyboard: [[{ text: `Done (${habitName})`, callback_data: `${prefix}${safeHabit}` }]],
     },
   });
 }
@@ -191,6 +210,9 @@ async function downloadTelegramFile(
   }
   const fileUrl = `https://api.telegram.org/file/bot${config.telegramBotToken}/${fileInfo.file_path}`;
   const res = await fetch(fileUrl, { signal: AbortSignal.timeout(20_000) });
+  if (!res.ok) {
+    throw new Error(`Telegram file download failed: HTTP ${res.status}`);
+  }
   const arrayBuf = await res.arrayBuffer();
   return {
     data: Buffer.from(arrayBuf),
@@ -200,9 +222,12 @@ async function downloadTelegramFile(
 }
 
 let isTelegramStopping = false;
+let pollAbortController: AbortController | null = null;
 
 export function stopTelegramBot(): void {
   isTelegramStopping = true;
+  pollAbortController?.abort();
+  pollAbortController = null;
 }
 
 export function startTelegramBot(onMessage: IncomingMessageCallback): void {
@@ -220,7 +245,7 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
       const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? "");
       const senderId = String(cb.from?.id ?? "");
       if (!chatId) return;
-      if (!config.publicMode && config.telegramOwnerId && senderId !== config.telegramOwnerId) {
+      if (!config.publicMode && (!config.telegramOwnerId || senderId !== config.telegramOwnerId)) {
         return;
       }
 
@@ -326,12 +351,17 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
 
   const poll = async (): Promise<void> => {
     if (isTelegramStopping) return;
+    pollAbortController = new AbortController();
     try {
-      const updates = (await callTelegram("getUpdates", {
-        offset,
-        timeout: 25,
-        allowed_updates: ["message", "callback_query"],
-      })) as Array<any>;
+      const updates = (await callTelegram(
+        "getUpdates",
+        {
+          offset,
+          timeout: 25,
+          allowed_updates: ["message", "callback_query"],
+        },
+        pollAbortController.signal
+      )) as Array<any>;
 
       for (const upd of updates) {
         offset = upd.update_id + 1;
@@ -344,8 +374,13 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
         );
       }
     } catch (err) {
+      if (isTelegramStopping || (err instanceof Error && err.name === "AbortError")) {
+        return;
+      }
       console.error("[Telegram] Polling error:", err);
       await new Promise((r) => setTimeout(r, 3000));
+    } finally {
+      pollAbortController = null;
     }
 
     if (!isTelegramStopping) {

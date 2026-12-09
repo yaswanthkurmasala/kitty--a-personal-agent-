@@ -52,9 +52,15 @@ export async function createCalendarEvent(params: {
   }
 
   const startDate = new Date(params.startIso);
+  if (Number.isNaN(startDate.getTime())) {
+    throw new Error(`Invalid calendar event start time: ${params.startIso}`);
+  }
   const endDate = params.endIso
     ? new Date(params.endIso)
     : new Date(startDate.getTime() + 60 * 60 * 1000);
+  if (Number.isNaN(endDate.getTime())) {
+    throw new Error(`Invalid calendar event end time: ${params.endIso}`);
+  }
 
   const calendar = google.calendar({ version: "v3", auth });
   const res = await calendar.events.insert({

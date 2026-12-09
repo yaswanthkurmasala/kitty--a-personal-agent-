@@ -26,13 +26,18 @@ async function generateWithRetry(
   for (const model of fallbackModels) {
     for (let attempt = 1; attempt <= maxAttemptsPerModel; attempt++) {
       try {
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Gemini API request timed out after 35s")), 35_000)
-        );
-        return await Promise.race([
-          ai.models.generateContent({ ...params, model }),
-          timeoutPromise,
-        ]);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Gemini API request timed out after 35s")), 35_000);
+        });
+        try {
+          return await Promise.race([
+            ai.models.generateContent({ ...params, model }),
+            timeoutPromise,
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
@@ -314,8 +319,9 @@ export async function analyzeIncomingEmail(email: {
   subject: string;
   body: string;
 }): Promise<EmailAnalysisResult> {
-  const ai = getAi();
-  const ownerId = `${config.ownerPhone}@s.whatsapp.net`;
+  const ownerId = config.ownerPhone
+    ? `${config.ownerPhone}@s.whatsapp.net`
+    : `tg:${config.telegramOwnerId}`;
   const prefs = (await listPreferences(ownerId))
     .map((p) => `- ${p.instruction}`)
     .join("\n");

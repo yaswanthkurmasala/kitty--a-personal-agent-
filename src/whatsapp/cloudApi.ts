@@ -16,6 +16,7 @@ async function callCloudApi(payload: Record<string, unknown>): Promise<void> {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15_000),
   });
 
   if (!res.ok) {
@@ -65,9 +66,23 @@ export async function sendCloudReminderButtons(
   });
 }
 
+let cloudServer: http.Server | null = null;
+
+export function stopCloudWebhookServer(): void {
+  cloudServer?.close();
+  cloudServer = null;
+}
+
 export function startCloudWebhookServer(onMessage: IncomingCloudHandler): void {
+  const port = Number(process.env.PORT) || config.webhookPort;
   const server = http.createServer((req, res) => {
-    const reqUrl = new URL(req.url || "/", `http://localhost:${config.webhookPort}`);
+    const reqUrl = new URL(req.url || "/", `http://localhost:${port}`);
+
+    if (req.method === "GET" && (reqUrl.pathname === "/health" || reqUrl.pathname === "/")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ status: "ok", agent: "Kitty" }));
+      return;
+    }
 
     // Meta Webhook Verification
     if (req.method === "GET" && reqUrl.pathname === "/webhook") {
@@ -136,9 +151,8 @@ export function startCloudWebhookServer(onMessage: IncomingCloudHandler): void {
     res.end("Not found");
   });
 
-  server.listen(config.webhookPort, () => {
-    console.log(
-      `[CloudAPI] Webhook server listening on http://localhost:${config.webhookPort}/webhook`
-    );
+  cloudServer = server;
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`[CloudAPI] Webhook server listening on http://0.0.0.0:${port}/webhook`);
   });
 }

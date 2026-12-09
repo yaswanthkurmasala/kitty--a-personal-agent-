@@ -50,7 +50,12 @@ async function notifyBackgroundError(jobName: string, err: unknown): Promise<voi
 }
 
 function getOwnerUserId(): string {
-  return `${config.ownerPhone}@s.whatsapp.net`;
+  if (config.ownerPhone) return `${config.ownerPhone}@s.whatsapp.net`;
+  return `tg:${config.telegramOwnerId}`;
+}
+
+function hasOwnerConfigured(): boolean {
+  return Boolean(config.ownerPhone || config.telegramOwnerId);
 }
 
 async function notifyOwner(text: string): Promise<void> {
@@ -134,7 +139,7 @@ async function isCurrentlyInMeeting(): Promise<boolean> {
 }
 
 async function checkNewEmails(): Promise<void> {
-  if (!isGoogleConfigured() || !config.ownerPhone) return;
+  if (!isGoogleConfigured() || !hasOwnerConfigured()) return;
 
   try {
     const ownerId = getOwnerUserId();
@@ -190,7 +195,7 @@ async function checkNewEmails(): Promise<void> {
             const remindTime = new Date(
               new Date(created.start).getTime() - 15 * 60 * 1000
             ).toISOString();
-            createReminder(ownerId, `Upcoming: ${created.summary}`, remindTime, "email");
+            await createReminder(ownerId, `Upcoming: ${created.summary}`, remindTime, "email");
             lines.push(
               "",
               `_Added "${created.summary}" to Google Calendar & set a 15-min reminder._`
@@ -222,7 +227,7 @@ async function checkNewEmails(): Promise<void> {
 }
 
 async function checkUpcomingCalendarEvents(): Promise<void> {
-  if (!isGoogleConfigured() || !config.ownerPhone) return;
+  if (!isGoogleConfigured() || !hasOwnerConfigured()) return;
 
   try {
     const ownerId = getOwnerUserId();
@@ -253,65 +258,73 @@ async function checkUpcomingCalendarEvents(): Promise<void> {
 }
 
 async function sendMorningBriefing(): Promise<void> {
-  if (!config.ownerPhone) return;
+  if (!hasOwnerConfigured()) return;
 
-  const ownerId = getOwnerUserId();
-  const now = new Date();
-  const endOfDay = new Date(now);
-  endOfDay.setHours(23, 59, 59, 999);
+  try {
+    const ownerId = getOwnerUserId();
+    const now = new Date();
+    const endOfDay = new Date(now);
+    endOfDay.setHours(23, 59, 59, 999);
 
-  const reminders = await listPendingReminders(ownerId);
-  const events = isGoogleConfigured()
-    ? await listUpcomingCalendarEvents(now.toISOString(), endOfDay.toISOString(), 10)
-    : [];
-  const weather = await getWeatherForCity();
+    const reminders = await listPendingReminders(ownerId);
+    const events = isGoogleConfigured()
+      ? await listUpcomingCalendarEvents(now.toISOString(), endOfDay.toISOString(), 10)
+      : [];
+    const weather = await getWeatherForCity();
 
-  const parts = [`*Good Morning! Here's your daily brief:*`];
+    const parts = [`*Good Morning! Here's your daily brief:*`];
 
-  if (weather) {
-    parts.push("", `*Weather:* ${weather.summary}`);
-  }
-
-  if (events.length > 0) {
-    parts.push("", "*Today's Calendar:*");
-    for (const ev of events) {
-      const t = new Date(ev.start).toLocaleTimeString("en-US", {
-        timeZone: config.timezone,
-        hour: "numeric",
-        minute: "2-digit",
-      });
-      parts.push(`• ${t} — ${ev.summary}`);
+    if (weather) {
+      parts.push("", `*Weather:* ${weather.summary}`);
     }
-  } else {
-    parts.push("", "*Today's Calendar:* No events scheduled.");
-  }
 
-  if (reminders.length > 0) {
-    parts.push("", `*Pending Reminders (${reminders.length}):*`);
-    for (const r of reminders.slice(0, 5)) {
-      const t = new Date(r.remind_at).toLocaleString("en-US", {
-        timeZone: config.timezone,
-        dateStyle: "short",
-        timeStyle: "short",
-      });
-      parts.push(`• ${r.title} (${t})`);
+    if (events.length > 0) {
+      parts.push("", "*Today's Calendar:*");
+      for (const ev of events) {
+        const t = new Date(ev.start).toLocaleTimeString("en-US", {
+          timeZone: config.timezone,
+          hour: "numeric",
+          minute: "2-digit",
+        });
+        parts.push(`• ${t} — ${ev.summary}`);
+      }
+    } else {
+      parts.push("", "*Today's Calendar:* No events scheduled.");
     }
-  }
 
-  await notifyOwner(parts.join("\n"));
+    if (reminders.length > 0) {
+      parts.push("", `*Pending Reminders (${reminders.length}):*`);
+      for (const r of reminders.slice(0, 5)) {
+        const t = new Date(r.remind_at).toLocaleString("en-US", {
+          timeZone: config.timezone,
+          dateStyle: "short",
+          timeStyle: "short",
+        });
+        parts.push(`• ${r.title} (${t})`);
+      }
+    }
+
+    await notifyOwner(parts.join("\n"));
+  } catch (err) {
+    console.error("[Scheduler] sendMorningBriefing error:", err);
+  }
 }
 
 async function sendEveningDigest(): Promise<void> {
-  if (!config.ownerPhone) return;
-  const ownerId = getOwnerUserId();
-  const held = await popUndeliveredHeldEmails(ownerId);
-  if (held.length === 0) return;
+  if (!hasOwnerConfigured()) return;
+  try {
+    const ownerId = getOwnerUserId();
+    const held = await popUndeliveredHeldEmails(ownerId);
+    if (held.length === 0) return;
 
-  const lines = [`*Evening Email Digest (${held.length} updates):*`];
-  for (const item of held) {
-    lines.push("", `• *${item.subject}* — _${item.sender}_\n  ${item.summary}`);
+    const lines = [`*Evening Email Digest (${held.length} updates):*`];
+    for (const item of held) {
+      lines.push("", `• *${item.subject}* — _${item.sender}_\n  ${item.summary}`);
+    }
+    await notifyOwner(lines.join("\n"));
+  } catch (err) {
+    console.error("[Scheduler] sendEveningDigest error:", err);
   }
-  await notifyOwner(lines.join("\n"));
 }
 
 async function checkDailyHabits(): Promise<void> {
@@ -343,68 +356,80 @@ async function checkDailyHabits(): Promise<void> {
 }
 
 async function checkRecurringBills(): Promise<void> {
-  const now = new Date();
-  const localParts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: config.timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(now);
-  const year = localParts.find((p) => p.type === "year")?.value ?? "2026";
-  const month = localParts.find((p) => p.type === "month")?.value ?? "01";
-  const day = Number(localParts.find((p) => p.type === "day")?.value ?? "1");
-  const yearMonth = `${year}-${month}`;
+  try {
+    const now = new Date();
+    const localParts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: config.timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now);
+    const year = localParts.find((p) => p.type === "year")?.value ?? "2026";
+    const month = localParts.find((p) => p.type === "month")?.value ?? "01";
+    const day = Number(localParts.find((p) => p.type === "day")?.value ?? "1");
+    const yearMonth = `${year}-${month}`;
 
-  for (const bill of await getAllRecurringBills()) {
-    if (bill.last_notified_month === yearMonth) continue;
-    const daysLeft = bill.day_of_month - day;
-    if (daysLeft >= 0 && daysLeft <= bill.remind_days_before) {
-      await markBillNotified(bill.id, yearMonth);
-      const msg = `*Bill / EMI Reminder:* ${bill.title} (${bill.currency} ${bill.amount}) is due on day ${bill.day_of_month} (${daysLeft === 0 ? "today" : `in ${daysLeft} day(s)`}).`;
-      if (bill.user_id.startsWith("tg:")) {
-        await sendTelegramMessage(bill.user_id.slice(3), msg);
-      } else {
-        await sendWhatsAppMessage(msg, bill.user_id);
+    for (const bill of await getAllRecurringBills()) {
+      if (bill.last_notified_month === yearMonth) continue;
+      const daysLeft = bill.day_of_month - day;
+      if (daysLeft >= 0 && daysLeft <= bill.remind_days_before) {
+        try {
+          const msg = `*Bill / EMI Reminder:* ${bill.title} (${bill.currency} ${bill.amount}) is due on day ${bill.day_of_month} (${daysLeft === 0 ? "today" : `in ${daysLeft} day(s)`}).`;
+          if (bill.user_id.startsWith("tg:")) {
+            await sendTelegramMessage(bill.user_id.slice(3), msg);
+          } else {
+            await sendWhatsAppMessage(msg, bill.user_id);
+          }
+          await markBillNotified(bill.id, yearMonth);
+        } catch (billErr) {
+          console.error(`[Scheduler] Failed bill reminder (${bill.title}):`, billErr);
+        }
       }
     }
+  } catch (err) {
+    console.error("[Scheduler] checkRecurringBills error:", err);
   }
 }
 
 async function sendWeeklyReport(): Promise<void> {
-  if (!config.ownerPhone && !config.telegramOwnerId) return;
-  const userIds = [
-    ...(config.ownerPhone ? [getOwnerUserId()] : []),
-    ...(config.telegramOwnerId ? [`tg:${config.telegramOwnerId}`] : []),
-  ];
+  if (!hasOwnerConfigured()) return;
+  try {
+    const userIds = [
+      ...(config.ownerPhone ? [getOwnerUserId()] : []),
+      ...(config.telegramOwnerId ? [`tg:${config.telegramOwnerId}`] : []),
+    ];
 
-  // Summarize expenses & reminders across owner's channels
-  let totalDebit = 0;
-  let totalCredit = 0;
-  let completedReminders = 0;
-  const habitLines: string[] = [];
+    // Summarize expenses & reminders across owner's channels
+    let totalDebit = 0;
+    let totalCredit = 0;
+    let completedReminders = 0;
+    const habitLines: string[] = [];
 
-  for (const uid of userIds) {
-    for (const exp of await listExpenses(uid, 7)) {
-      if (exp.tx_type === "credit") totalCredit += exp.amount;
-      else totalDebit += exp.amount;
+    for (const uid of userIds) {
+      for (const exp of await listExpenses(uid, 7)) {
+        if (exp.tx_type === "credit") totalCredit += exp.amount;
+        else totalDebit += exp.amount;
+      }
+      completedReminders += await countCompletedRemindersLast7Days(uid);
+      for (const h of await listHabits(uid)) {
+        habitLines.push(`• ${h.name}: ${h.streak} day streak`);
+      }
     }
-    completedReminders += await countCompletedRemindersLast7Days(uid);
-    for (const h of await listHabits(uid)) {
-      habitLines.push(`• ${h.name}: ${h.streak} day streak`);
-    }
-  }
 
-  const lines = [
-    "*Weekly Sunday Report (Last 7 Days):*",
-    "",
-    `• *Spent (Debit):* INR ${totalDebit.toFixed(2)}`,
-    `• *Received (Credit):* INR ${totalCredit.toFixed(2)}`,
-    `• *Reminders Completed:* ${completedReminders}`,
-  ];
-  if (habitLines.length > 0) {
-    lines.push("", "*Habit Streaks:*", ...habitLines);
+    const lines = [
+      "*Weekly Sunday Report (Last 7 Days):*",
+      "",
+      `• *Spent (Debit):* INR ${totalDebit.toFixed(2)}`,
+      `• *Received (Credit):* INR ${totalCredit.toFixed(2)}`,
+      `• *Reminders Completed:* ${completedReminders}`,
+    ];
+    if (habitLines.length > 0) {
+      lines.push("", "*Habit Streaks:*", ...habitLines);
+    }
+    await notifyOwner(lines.join("\n"));
+  } catch (err) {
+    console.error("[Scheduler] sendWeeklyReport error:", err);
   }
-  await notifyOwner(lines.join("\n"));
 }
 
 export function startScheduler(): void {
