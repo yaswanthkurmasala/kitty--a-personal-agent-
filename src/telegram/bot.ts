@@ -22,6 +22,36 @@ async function callTelegram(method: string, body: Record<string, unknown>): Prom
   return json.result;
 }
 
+const userQueues = new Map<string, Promise<void>>();
+
+function enqueueForUser(userKey: string, task: () => Promise<void>): void {
+  const prev = userQueues.get(userKey) ?? Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(task)
+    .finally(() => {
+      if (userQueues.get(userKey) === next) {
+        userQueues.delete(userKey);
+      }
+    });
+  userQueues.set(userKey, next);
+}
+
+function splitTelegramChunks(text: string, maxLen = 3800): string[] {
+  if (text.length <= maxLen) return [text];
+  const chunks: string[] = [];
+  let remaining = text;
+  while (remaining.length > maxLen) {
+    let splitAt = remaining.lastIndexOf("\n", maxLen);
+    if (splitAt < maxLen * 0.5) splitAt = remaining.lastIndexOf(" ", maxLen);
+    if (splitAt <= 0) splitAt = maxLen;
+    chunks.push(remaining.slice(0, splitAt).trim());
+    remaining = remaining.slice(splitAt).trim();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 function markdownToTelegramHtml(text: string): string {
   const escaped = text
     .replace(/&/g, "&amp;")
@@ -35,17 +65,19 @@ function markdownToTelegramHtml(text: string): string {
 
 export async function sendTelegramMessage(chatId: string, text: string): Promise<void> {
   if (!config.telegramBotToken) return;
-  try {
-    await callTelegram("sendMessage", {
-      chat_id: chatId,
-      text: markdownToTelegramHtml(text),
-      parse_mode: "HTML",
-    });
-  } catch {
-    await callTelegram("sendMessage", {
-      chat_id: chatId,
-      text,
-    });
+  for (const chunk of splitTelegramChunks(text)) {
+    try {
+      await callTelegram("sendMessage", {
+        chat_id: chatId,
+        text: markdownToTelegramHtml(chunk),
+        parse_mode: "HTML",
+      });
+    } catch {
+      await callTelegram("sendMessage", {
+        chat_id: chatId,
+        text: chunk,
+      });
+    }
   }
 }
 
@@ -55,7 +87,11 @@ export async function sendTelegramVoice(chatId: string, audioBuffer: Buffer): Pr
   form.append("chat_id", chatId);
   form.append("title", "Kitty Voice Reply");
   form.append("audio", new Blob([new Uint8Array(audioBuffer)], { type: "audio/wav" }), "reply.wav");
-  const res = await fetch(tgApiUrl("sendAudio"), { method: "POST", body: form });
+  const res = await fetch(tgApiUrl("sendAudio"), {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(20_000),
+  });
   if (!res.ok) {
     throw new Error(`Telegram sendAudio failed: ${res.status}`);
   }
@@ -154,7 +190,7 @@ async function downloadTelegramFile(
     throw new Error("Telegram getFile returned no file_path");
   }
   const fileUrl = `https://api.telegram.org/file/bot${config.telegramBotToken}/${fileInfo.file_path}`;
-  const res = await fetch(fileUrl);
+  const res = await fetch(fileUrl, { signal: AbortSignal.timeout(20_000) });
   const arrayBuf = await res.arrayBuffer();
   return {
     data: Buffer.from(arrayBuf),
@@ -299,8 +335,13 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
 
       for (const upd of updates) {
         offset = upd.update_id + 1;
-        // Run each update concurrently so slow tools don't block new messages
-        void handleUpdate(upd).catch((err) => console.error("[Telegram] Unhandled update error:", err));
+        const queueKey = String(
+          upd.message?.chat?.id ?? upd.callback_query?.message?.chat?.id ?? upd.callback_query?.from?.id ?? "global"
+        );
+        // Process different chats concurrently; serialize per chat so history/tools never race
+        enqueueForUser(queueKey, () =>
+          handleUpdate(upd).catch((err) => console.error("[Telegram] Unhandled update error:", err))
+        );
       }
     } catch (err) {
       console.error("[Telegram] Polling error:", err);
