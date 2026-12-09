@@ -21,18 +21,27 @@ export function getAuthorizedGoogleClient() {
   if (!isGoogleConfigured()) {
     return null;
   }
-  if (!fs.existsSync(config.googleTokensPath)) {
+
+  let tokens: Record<string, unknown> | null = null;
+  if (process.env.GOOGLE_TOKENS_JSON) {
+    tokens = JSON.parse(process.env.GOOGLE_TOKENS_JSON);
+  } else if (fs.existsSync(config.googleTokensPath)) {
+    tokens = JSON.parse(fs.readFileSync(config.googleTokensPath, "utf8"));
+  }
+
+  if (!tokens) {
     return null;
   }
 
   const client = createOAuthClient();
-  const tokens = JSON.parse(fs.readFileSync(config.googleTokensPath, "utf8"));
   client.setCredentials(tokens);
 
   client.on("tokens", (newTokens) => {
     const merged = { ...tokens, ...newTokens };
-    fs.mkdirSync(config.dataDir, { recursive: true });
-    fs.writeFileSync(config.googleTokensPath, JSON.stringify(merged, null, 2));
+    if (!process.env.GOOGLE_TOKENS_JSON) {
+      fs.mkdirSync(config.dataDir, { recursive: true });
+      fs.writeFileSync(config.googleTokensPath, JSON.stringify(merged, null, 2));
+    }
   });
 
   return client;

@@ -11,13 +11,13 @@ export async function handleIncomingMessage(
   const lower = text.trim().toLowerCase();
 
   if (!media && lower === "/reset") {
-    clearMessages(userId);
+    await clearMessages(userId);
     return "Conversation memory cleared. Fresh start!";
   }
 
   if (!media && (lower === "/help" || lower === "/start" || lower === "help")) {
-    const reminders = listPendingReminders(userId);
-    const prefs = listPreferences(userId);
+    const reminders = await listPendingReminders(userId);
+    const prefs = await listPreferences(userId);
     return [
       "**Kitty — Your Personal AI Assistant**",
       "Just chat naturally (text, voice notes, photos, or PDFs) in Telugu, Tenglish, or English!",

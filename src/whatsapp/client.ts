@@ -265,7 +265,7 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
       if (locMsg?.degreesLatitude != null && locMsg?.degreesLongitude != null) {
         const latitude = locMsg.degreesLatitude;
         const longitude = locMsg.degreesLongitude;
-        upsertPreference(userId, "weather_coords", `${latitude},${longitude}`);
+        await upsertPreference(userId, "weather_coords", `${latitude},${longitude}`);
         const w = await getWeatherForCity(undefined, { latitude, longitude });
         await sendWhatsAppMessage(
           w

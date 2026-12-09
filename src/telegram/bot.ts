@@ -230,7 +230,7 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
         const text = String(msg.text ?? msg.caption ?? "");
         if (msg.location) {
           const { latitude, longitude } = msg.location as { latitude: number; longitude: number };
-          upsertPreference(`tg:${chatId}`, "weather_coords", `${latitude},${longitude}`);
+          await upsertPreference(`tg:${chatId}`, "weather_coords", `${latitude},${longitude}`);
           const w = await getWeatherForCity(undefined, { latitude, longitude });
           await sendTelegramMessage(
             chatId,

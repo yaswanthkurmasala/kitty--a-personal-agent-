@@ -26,7 +26,7 @@ function startHealthServer(): void {
 async function main(): Promise<void> {
   console.log("Starting WhatsApp AI Agent...");
   validateCoreConfig();
-  initDatabase();
+  await initDatabase();
 
   startHealthServer();
   await startWhatsAppClient(handleIncomingMessage);

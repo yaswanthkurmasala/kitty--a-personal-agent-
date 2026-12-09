@@ -39,18 +39,18 @@ async function notifyOwner(text: string): Promise<void> {
   const ownerId = getOwnerUserId();
   if (config.ownerPhone) {
     await sendWhatsAppMessage(text, ownerId);
-    addMessage(ownerId, "model", text);
+    await addMessage(ownerId, "model", text);
   }
   if (config.telegramBotToken && config.telegramOwnerId) {
     await sendTelegramMessage(config.telegramOwnerId, text);
-    addMessage(`tg:${config.telegramOwnerId}`, "model", text);
+    await addMessage(`tg:${config.telegramOwnerId}`, "model", text);
   }
 }
 
 async function checkDueReminders(): Promise<void> {
   try {
     const nowIso = new Date().toISOString();
-    const due = getDueReminders(nowIso);
+    const due = await getDueReminders(nowIso);
 
     for (const r of due) {
       try {
@@ -60,8 +60,8 @@ async function checkDueReminders(): Promise<void> {
         } else {
           await sendReminderCard(r.user_id, r.id, r.title, r.remind_at);
         }
-        addMessage(r.user_id, "model", `Reminder sent: ${r.title}`);
-        markReminderSent(r.id);
+        await addMessage(r.user_id, "model", `Reminder sent: ${r.title}`);
+        await markReminderSent(r.id);
         console.log(`[Scheduler] Sent reminder #${r.id} to ${r.user_id}: ${r.title}`);
       } catch (itemErr) {
         console.error(`[Scheduler] Failed reminder #${r.id}:`, itemErr);
@@ -114,9 +114,9 @@ async function checkNewEmails(): Promise<void> {
     const ownerId = getOwnerUserId();
     const unread = await fetchUnreadEmails(5);
     for (const email of unread) {
-      if (isEmailProcessed(email.id)) continue;
+      if (await isEmailProcessed(email.id)) continue;
 
-      markEmailProcessed(email.id, email.subject, email.from);
+      await markEmailProcessed(email.id, email.subject, email.from);
 
       const analysis = await analyzeIncomingEmail({
         from: email.from,
@@ -139,7 +139,7 @@ async function checkNewEmails(): Promise<void> {
 
       if (analysis.expense?.has_expense && analysis.expense.amount && analysis.expense.merchant) {
         const txType = analysis.expense.tx_type === "credit" ? "credit" : "debit";
-        const exp = recordExpense({
+        const exp = await recordExpense({
           userId: ownerId,
           gmailId: email.id,
           txType,
@@ -183,7 +183,7 @@ async function checkNewEmails(): Promise<void> {
       const emailMsg = lines.join("\n");
       const shouldHold = !analysis.urgent && (isWithinQuietHours() || (await isCurrentlyInMeeting()));
       if (shouldHold) {
-        queueHeldEmail(ownerId, email.from, email.subject, analysis.summary);
+        await queueHeldEmail(ownerId, email.from, email.subject, analysis.summary);
         console.log(`[Gmail] Held non-urgent email for digest: ${email.subject}`);
       } else {
         await notifyOwner(emailMsg);
@@ -208,8 +208,8 @@ async function checkUpcomingCalendarEvents(): Promise<void> {
     );
 
     for (const ev of events) {
-      if (!ev.id || isCalendarEventNotified(ev.id)) continue;
-      markCalendarEventNotified(ev.id, ev.start);
+      if (!ev.id || (await isCalendarEventNotified(ev.id))) continue;
+      await markCalendarEventNotified(ev.id, ev.start);
 
       const timeStr = new Date(ev.start).toLocaleTimeString("en-US", {
         timeZone: config.timezone,
@@ -232,7 +232,7 @@ async function sendMorningBriefing(): Promise<void> {
   const endOfDay = new Date(now);
   endOfDay.setHours(23, 59, 59, 999);
 
-  const reminders = listPendingReminders(ownerId);
+  const reminders = await listPendingReminders(ownerId);
   const events = isGoogleConfigured()
     ? await listUpcomingCalendarEvents(now.toISOString(), endOfDay.toISOString(), 10)
     : [];
@@ -276,7 +276,7 @@ async function sendMorningBriefing(): Promise<void> {
 async function sendEveningDigest(): Promise<void> {
   if (!config.ownerPhone) return;
   const ownerId = getOwnerUserId();
-  const held = popUndeliveredHeldEmails(ownerId);
+  const held = await popUndeliveredHeldEmails(ownerId);
   if (held.length === 0) return;
 
   const lines = [`*Evening Email Digest (${held.length} updates):*`];
@@ -294,7 +294,7 @@ async function checkDailyHabits(): Promise<void> {
       minute: "2-digit",
       hour12: false,
     });
-    const habits = getHabitsDueAtTime(hhmm);
+    const habits = await getHabitsDueAtTime(hhmm);
     for (const h of habits) {
       try {
         if (h.user_id.startsWith("tg:")) {
@@ -327,11 +327,11 @@ async function checkRecurringBills(): Promise<void> {
   const day = Number(localParts.find((p) => p.type === "day")?.value ?? "1");
   const yearMonth = `${year}-${month}`;
 
-  for (const bill of getAllRecurringBills()) {
+  for (const bill of await getAllRecurringBills()) {
     if (bill.last_notified_month === yearMonth) continue;
     const daysLeft = bill.day_of_month - day;
     if (daysLeft >= 0 && daysLeft <= bill.remind_days_before) {
-      markBillNotified(bill.id, yearMonth);
+      await markBillNotified(bill.id, yearMonth);
       const msg = `*Bill / EMI Reminder:* ${bill.title} (${bill.currency} ${bill.amount}) is due on day ${bill.day_of_month} (${daysLeft === 0 ? "today" : `in ${daysLeft} day(s)`}).`;
       if (bill.user_id.startsWith("tg:")) {
         await sendTelegramMessage(bill.user_id.slice(3), msg);
@@ -356,12 +356,12 @@ async function sendWeeklyReport(): Promise<void> {
   const habitLines: string[] = [];
 
   for (const uid of userIds) {
-    for (const exp of listExpenses(uid, 7)) {
+    for (const exp of await listExpenses(uid, 7)) {
       if (exp.tx_type === "credit") totalCredit += exp.amount;
       else totalDebit += exp.amount;
     }
-    completedReminders += countCompletedRemindersLast7Days(uid);
-    for (const h of listHabits(uid)) {
+    completedReminders += await countCompletedRemindersLast7Days(uid);
+    for (const h of await listHabits(uid)) {
       habitLines.push(`• ${h.name}: ${h.streak} day streak`);
     }
   }

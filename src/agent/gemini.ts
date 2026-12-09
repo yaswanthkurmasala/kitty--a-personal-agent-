@@ -33,7 +33,7 @@ async function generateWithRetry(
   throw lastErr;
 }
 
-function buildSystemPrompt(userId: string, userName?: string): string {
+async function buildSystemPrompt(userId: string, userName?: string): Promise<string> {
   const now = new Date();
   const localTimeStr = now.toLocaleString("en-US", {
     timeZone: config.timezone,
@@ -41,7 +41,7 @@ function buildSystemPrompt(userId: string, userName?: string): string {
     timeStyle: "short",
   });
 
-  const prefs = listPreferences(userId);
+  const prefs = await listPreferences(userId);
   const prefsBlock =
     prefs.length > 0
       ? prefs.map((p) => `- [${p.key}]: ${p.instruction}`).join("\n")
@@ -79,7 +79,7 @@ export async function runAgent(
   media?: MediaAttachment,
   userName?: string
 ): Promise<string> {
-  touchUser(userId, userName);
+  await touchUser(userId, userName);
 
   const label =
     media?.kind === "audio"
@@ -92,9 +92,9 @@ export async function runAgent(
   const savedUserText = media
     ? `${label}${userMessage ? ` ${userMessage}` : ""}`
     : userMessage;
-  addMessage(userId, "user", savedUserText);
+  await addMessage(userId, "user", savedUserText);
 
-  const history = getRecentMessages(userId, 20);
+  const history = await getRecentMessages(userId, 20);
   const contents: Content[] = history.slice(0, -1).map((m) => ({
     role: m.role,
     parts: [{ text: m.content }],
@@ -126,7 +126,7 @@ export async function runAgent(
     });
   }
 
-  const systemInstruction = buildSystemPrompt(userId, userName);
+  const systemInstruction = await buildSystemPrompt(userId, userName);
   const tools = getToolsForUser(userId);
 
   for (let step = 0; step < 6; step++) {
@@ -142,7 +142,7 @@ export async function runAgent(
     const calls = response.functionCalls;
     if (!calls || calls.length === 0) {
       const finalText = response.text?.trim() || "Got it!";
-      addMessage(userId, "model", finalText);
+      await addMessage(userId, "model", finalText);
       return finalText;
     }
 
@@ -178,7 +178,7 @@ export async function runAgent(
 
   const fallback =
     "I ran into too many steps while handling that—could you rephrase or break it down?";
-  addMessage(userId, "model", fallback);
+  await addMessage(userId, "model", fallback);
   return fallback;
 }
 
@@ -292,7 +292,7 @@ export async function analyzeIncomingEmail(email: {
 }): Promise<EmailAnalysisResult> {
   const ai = getAi();
   const ownerId = `${config.ownerPhone}@s.whatsapp.net`;
-  const prefs = listPreferences(ownerId)
+  const prefs = (await listPreferences(ownerId))
     .map((p) => `- ${p.instruction}`)
     .join("\n");
 

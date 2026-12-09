@@ -622,37 +622,37 @@ export async function executeTool(
     }
 
     case "complete_reminder": {
-      const targetId = args.id ? Number(args.id) : getLastSentReminder(userId)?.id;
+      const targetId = args.id ? Number(args.id) : (await getLastSentReminder(userId))?.id;
       if (!targetId) return { success: false, error: "No active reminder found to complete." };
-      const ok = completeReminder(targetId, userId);
+      const ok = await completeReminder(targetId, userId);
       return { success: ok, id: targetId };
     }
 
     case "snooze_reminder": {
-      const targetId = args.id ? Number(args.id) : getLastSentReminder(userId)?.id;
+      const targetId = args.id ? Number(args.id) : (await getLastSentReminder(userId))?.id;
       if (!targetId) return { success: false, error: "No recent reminder found to snooze." };
       const newIso = new Date(String(args.new_remind_at_iso ?? "")).toISOString();
-      const updated = snoozeReminder(targetId, userId, newIso);
+      const updated = await snoozeReminder(targetId, userId, newIso);
       return updated ? { success: true, reminder: updated } : { success: false };
     }
 
     case "cancel_reminder": {
-      const ok = cancelReminder(Number(args.id), userId);
+      const ok = await cancelReminder(Number(args.id), userId);
       return { success: ok };
     }
 
     case "save_preference": {
-      const pref = upsertPreference(userId, String(args.key), String(args.instruction));
+      const pref = await upsertPreference(userId, String(args.key), String(args.instruction));
       return { success: true, preference: pref };
     }
 
     case "remove_preference": {
-      const ok = deletePreference(userId, String(args.key));
+      const ok = await deletePreference(userId, String(args.key));
       return { success: ok };
     }
 
     case "log_expense": {
-      const expense = recordExpense({
+      const expense = await recordExpense({
         userId,
         txType: args.tx_type === "credit" ? "credit" : "debit",
         amount: Number(args.amount),
@@ -666,7 +666,7 @@ export async function executeTool(
 
     case "get_expenses": {
       const days = args.days ? Number(args.days) : 30;
-      const items = listExpenses(userId, days);
+      const items = await listExpenses(userId, days);
       const summaryByCurrency: Record<string, { debit: number; credit: number; net: number }> = {};
       for (const item of items) {
         const cur = summaryByCurrency[item.currency] ?? { debit: 0, credit: 0, net: 0 };
@@ -741,16 +741,16 @@ export async function executeTool(
 
     case "complete_habit": {
       const today = new Date().toLocaleDateString("en-CA", { timeZone: config.timezone });
-      const habit = completeHabit(userId, String(args.name), today);
+      const habit = await completeHabit(userId, String(args.name), today);
       return habit ? { success: true, habit } : { success: false, error: "Habit not found." };
     }
 
     case "list_habits": {
-      return { habits: listHabits(userId) };
+      return { habits: await listHabits(userId) };
     }
 
     case "add_recurring_bill": {
-      const bill = createRecurringBill({
+      const bill = await createRecurringBill({
         userId,
         title: String(args.title),
         amount: Number(args.amount),
@@ -762,11 +762,11 @@ export async function executeTool(
     }
 
     case "list_recurring_bills": {
-      return { bills: listRecurringBills(userId) };
+      return { bills: await listRecurringBills(userId) };
     }
 
     case "remove_recurring_bill": {
-      const ok = deleteRecurringBill(userId, Number(args.id));
+      const ok = await deleteRecurringBill(userId, Number(args.id));
       return { success: ok };
     }
 
@@ -775,7 +775,7 @@ export async function executeTool(
         const weather = await getWeatherForCity(String(args.city));
         return weather ?? { error: "Could not fetch weather right now." };
       }
-      const locPref = listPreferences(userId).find((p) => p.key === "weather_coords");
+      const locPref = (await listPreferences(userId)).find((p) => p.key === "weather_coords");
       if (locPref) {
         const [latStr, lonStr] = locPref.instruction.split(",");
         const latitude = Number(latStr);
@@ -804,7 +804,7 @@ export async function executeTool(
 
     case "get_food_logs": {
       const days = args.days ? Number(args.days) : 1;
-      const logs = listFoodLogs(userId, days);
+      const logs = await listFoodLogs(userId, days);
       const totals = logs.reduce(
         (acc, item) => ({
           calories: acc.calories + (item.calories_est ?? 0),
@@ -852,7 +852,7 @@ export async function executeTool(
         const extracted = await extractTransactionsBatch(batch);
         for (const tx of extracted) {
           if (!tx.is_transaction || !tx.amount || !tx.merchant) continue;
-          recordExpense({
+          await recordExpense({
             userId,
             gmailId: tx.gmail_id,
             txType: tx.tx_type === "credit" ? "credit" : "debit",
@@ -867,7 +867,7 @@ export async function executeTool(
         }
       }
 
-      const items = listExpenses(userId, days);
+      const items = await listExpenses(userId, days);
       const summaryByCurrency: Record<string, { debit: number; credit: number; net: number }> = {};
       for (const item of items) {
         const cur = summaryByCurrency[item.currency] ?? { debit: 0, credit: 0, net: 0 };
@@ -895,7 +895,7 @@ export async function executeTool(
       const periodLabel = args.period_label
         ? String(args.period_label)
         : `Last ${days} Day(s)`;
-      const transactions = listExpenses(userId, days);
+      const transactions = await listExpenses(userId, days);
       const pdfBuffer = await generateExpenseDashboardPdf({
         periodLabel,
         transactions,
