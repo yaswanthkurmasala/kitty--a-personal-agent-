@@ -1,0 +1,443 @@
+import cron from "node-cron";
+import { config, isGoogleConfigured } from "../config.js";
+import {
+  addMessage,
+  countCompletedRemindersLast7Days,
+  createReminder,
+  getAllRecurringBills,
+  getDueReminders,
+  getHabitsDueAtTime,
+  isCalendarEventNotified,
+  isEmailProcessed,
+  listExpenses,
+  listHabits,
+  listPendingReminders,
+  markBillNotified,
+  markCalendarEventNotified,
+  markEmailProcessed,
+  markReminderSent,
+  popUndeliveredHeldEmails,
+  queueHeldEmail,
+  recordExpense,
+} from "../db/index.js";
+import { analyzeIncomingEmail } from "../agent/gemini.js";
+import { createCalendarEvent, listUpcomingCalendarEvents } from "../services/calendar.js";
+import { fetchUnreadEmails } from "../services/gmail.js";
+import { getWeatherForCity } from "../services/weather.js";
+import {
+  sendTelegramHabitCard,
+  sendTelegramMessage,
+  sendTelegramReminderCard,
+} from "../telegram/bot.js";
+import { sendReminderCard, sendWhatsAppMessage } from "../whatsapp/client.js";
+
+function getOwnerUserId(): string {
+  return `${config.ownerPhone}@s.whatsapp.net`;
+}
+
+async function notifyOwner(text: string): Promise<void> {
+  const ownerId = getOwnerUserId();
+  if (config.ownerPhone) {
+    await sendWhatsAppMessage(text, ownerId);
+    addMessage(ownerId, "model", text);
+  }
+  if (config.telegramBotToken && config.telegramOwnerId) {
+    await sendTelegramMessage(config.telegramOwnerId, text);
+    addMessage(`tg:${config.telegramOwnerId}`, "model", text);
+  }
+}
+
+async function checkDueReminders(): Promise<void> {
+  try {
+    const nowIso = new Date().toISOString();
+    const due = getDueReminders(nowIso);
+
+    for (const r of due) {
+      try {
+        if (r.user_id.startsWith("tg:")) {
+          const chatId = r.user_id.slice(3);
+          await sendTelegramReminderCard(chatId, r.id, r.title, r.remind_at);
+        } else {
+          await sendReminderCard(r.user_id, r.id, r.title, r.remind_at);
+        }
+        addMessage(r.user_id, "model", `Reminder sent: ${r.title}`);
+        markReminderSent(r.id);
+        console.log(`[Scheduler] Sent reminder #${r.id} to ${r.user_id}: ${r.title}`);
+      } catch (itemErr) {
+        console.error(`[Scheduler] Failed reminder #${r.id}:`, itemErr);
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler] checkDueReminders error:", err);
+  }
+}
+
+function isWithinQuietHours(): boolean {
+  if (!/^\d{2}:\d{2}$/.test(config.quietHoursStart) || !/^\d{2}:\d{2}$/.test(config.quietHoursEnd)) {
+    return false;
+  }
+  const nowStr = new Date().toLocaleTimeString("en-GB", {
+    timeZone: config.timezone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const [nowH, nowM] = nowStr.split(":").map(Number);
+  const [sH, sM] = config.quietHoursStart.split(":").map(Number);
+  const [eH, eM] = config.quietHoursEnd.split(":").map(Number);
+  const nowMin = nowH * 60 + nowM;
+  const startMin = sH * 60 + sM;
+  const endMin = eH * 60 + eM;
+
+  if (startMin <= endMin) {
+    return nowMin >= startMin && nowMin < endMin;
+  }
+  return nowMin >= startMin || nowMin < endMin;
+}
+
+async function isCurrentlyInMeeting(): Promise<boolean> {
+  if (!isGoogleConfigured()) return false;
+  try {
+    const now = new Date();
+    const in1Min = new Date(now.getTime() + 60 * 1000);
+    const events = await listUpcomingCalendarEvents(now.toISOString(), in1Min.toISOString(), 1);
+    return events.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function checkNewEmails(): Promise<void> {
+  if (!isGoogleConfigured() || !config.ownerPhone) return;
+
+  try {
+    const ownerId = getOwnerUserId();
+    const unread = await fetchUnreadEmails(5);
+    for (const email of unread) {
+      if (isEmailProcessed(email.id)) continue;
+
+      markEmailProcessed(email.id, email.subject, email.from);
+
+      const analysis = await analyzeIncomingEmail({
+        from: email.from,
+        subject: email.subject,
+        body: email.body,
+      });
+
+      if (!analysis.important) {
+        console.log(`[Gmail] Skipped low-priority email: ${email.subject}`);
+        continue;
+      }
+
+      const lines = [
+        `*New Email*`,
+        `*From:* ${email.from}`,
+        `*Subject:* ${email.subject}`,
+        "",
+        analysis.summary,
+      ];
+
+      if (analysis.expense?.has_expense && analysis.expense.amount && analysis.expense.merchant) {
+        const txType = analysis.expense.tx_type === "credit" ? "credit" : "debit";
+        const exp = recordExpense({
+          userId: ownerId,
+          gmailId: email.id,
+          txType,
+          amount: analysis.expense.amount,
+          currency: analysis.expense.currency || "INR",
+          merchant: analysis.expense.merchant,
+          category: analysis.expense.category || "general",
+          source: "email",
+        });
+        lines.push("", `_Logged ${txType}: ${exp.currency} ${exp.amount} (${exp.merchant})._`);
+      }
+
+      if (analysis.event?.has_event && analysis.event.start_iso && analysis.event.title) {
+        if (config.emailEventMode === "auto") {
+          try {
+            const created = await createCalendarEvent({
+              summary: analysis.event.title,
+              startIso: analysis.event.start_iso,
+              endIso: analysis.event.end_iso,
+              location: analysis.event.location,
+            });
+            const remindTime = new Date(
+              new Date(created.start).getTime() - 15 * 60 * 1000
+            ).toISOString();
+            createReminder(ownerId, `Upcoming: ${created.summary}`, remindTime, "email");
+            lines.push(
+              "",
+              `_Added "${created.summary}" to Google Calendar & set a 15-min reminder._`
+            );
+          } catch (err) {
+            console.error("[Gmail->Calendar] Failed to auto-create event:", err);
+          }
+        } else {
+          lines.push(
+            "",
+            `_Detected event: *${analysis.event.title}* (${analysis.event.start_iso}). Reply "Add it to my calendar" if you'd like me to book it!_`
+          );
+        }
+      }
+
+      const emailMsg = lines.join("\n");
+      const shouldHold = !analysis.urgent && (isWithinQuietHours() || (await isCurrentlyInMeeting()));
+      if (shouldHold) {
+        queueHeldEmail(ownerId, email.from, email.subject, analysis.summary);
+        console.log(`[Gmail] Held non-urgent email for digest: ${email.subject}`);
+      } else {
+        await notifyOwner(emailMsg);
+      }
+    }
+  } catch (err) {
+    console.error("[Gmail] Watcher error:", err);
+  }
+}
+
+async function checkUpcomingCalendarEvents(): Promise<void> {
+  if (!isGoogleConfigured() || !config.ownerPhone) return;
+
+  try {
+    const ownerId = getOwnerUserId();
+    const now = new Date();
+    const in20Mins = new Date(now.getTime() + 20 * 60 * 1000);
+    const events = await listUpcomingCalendarEvents(
+      now.toISOString(),
+      in20Mins.toISOString(),
+      5
+    );
+
+    for (const ev of events) {
+      if (!ev.id || isCalendarEventNotified(ev.id)) continue;
+      markCalendarEventNotified(ev.id, ev.start);
+
+      const timeStr = new Date(ev.start).toLocaleTimeString("en-US", {
+        timeZone: config.timezone,
+        hour: "numeric",
+        minute: "2-digit",
+      });
+      const loc = ev.location ? `\nLocation: ${ev.location}` : "";
+      await notifyOwner(`*Calendar Reminder:* "${ev.summary}" starts at ${timeStr}.${loc}`);
+    }
+  } catch (err) {
+    console.error("[Calendar] Sync error:", err);
+  }
+}
+
+async function sendMorningBriefing(): Promise<void> {
+  if (!config.ownerPhone) return;
+
+  const ownerId = getOwnerUserId();
+  const now = new Date();
+  const endOfDay = new Date(now);
+  endOfDay.setHours(23, 59, 59, 999);
+
+  const reminders = listPendingReminders(ownerId);
+  const events = isGoogleConfigured()
+    ? await listUpcomingCalendarEvents(now.toISOString(), endOfDay.toISOString(), 10)
+    : [];
+  const weather = await getWeatherForCity();
+
+  const parts = [`*Good Morning! Here's your daily brief:*`];
+
+  if (weather) {
+    parts.push("", `*Weather:* ${weather.summary}`);
+  }
+
+  if (events.length > 0) {
+    parts.push("", "*Today's Calendar:*");
+    for (const ev of events) {
+      const t = new Date(ev.start).toLocaleTimeString("en-US", {
+        timeZone: config.timezone,
+        hour: "numeric",
+        minute: "2-digit",
+      });
+      parts.push(`• ${t} — ${ev.summary}`);
+    }
+  } else {
+    parts.push("", "*Today's Calendar:* No events scheduled.");
+  }
+
+  if (reminders.length > 0) {
+    parts.push("", `*Pending Reminders (${reminders.length}):*`);
+    for (const r of reminders.slice(0, 5)) {
+      const t = new Date(r.remind_at).toLocaleString("en-US", {
+        timeZone: config.timezone,
+        dateStyle: "short",
+        timeStyle: "short",
+      });
+      parts.push(`• ${r.title} (${t})`);
+    }
+  }
+
+  await notifyOwner(parts.join("\n"));
+}
+
+async function sendEveningDigest(): Promise<void> {
+  if (!config.ownerPhone) return;
+  const ownerId = getOwnerUserId();
+  const held = popUndeliveredHeldEmails(ownerId);
+  if (held.length === 0) return;
+
+  const lines = [`*Evening Email Digest (${held.length} updates):*`];
+  for (const item of held) {
+    lines.push("", `• *${item.subject}* — _${item.sender}_\n  ${item.summary}`);
+  }
+  await notifyOwner(lines.join("\n"));
+}
+
+async function checkDailyHabits(): Promise<void> {
+  try {
+    const hhmm = new Date().toLocaleTimeString("en-GB", {
+      timeZone: config.timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const habits = getHabitsDueAtTime(hhmm);
+    for (const h of habits) {
+      try {
+        if (h.user_id.startsWith("tg:")) {
+          await sendTelegramHabitCard(h.user_id.slice(3), h.name, h.streak);
+        } else {
+          await sendWhatsAppMessage(
+            `Daily Habit Check-in: *${h.name}* (Streak: ${h.streak} day(s))\nReply *"Completed habit ${h.name}"* when done!`,
+            h.user_id
+          );
+        }
+      } catch (itemErr) {
+        console.error(`[Scheduler] Failed habit check-in (${h.name}):`, itemErr);
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler] checkDailyHabits error:", err);
+  }
+}
+
+async function checkRecurringBills(): Promise<void> {
+  const now = new Date();
+  const localParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: config.timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const year = localParts.find((p) => p.type === "year")?.value ?? "2026";
+  const month = localParts.find((p) => p.type === "month")?.value ?? "01";
+  const day = Number(localParts.find((p) => p.type === "day")?.value ?? "1");
+  const yearMonth = `${year}-${month}`;
+
+  for (const bill of getAllRecurringBills()) {
+    if (bill.last_notified_month === yearMonth) continue;
+    const daysLeft = bill.day_of_month - day;
+    if (daysLeft >= 0 && daysLeft <= bill.remind_days_before) {
+      markBillNotified(bill.id, yearMonth);
+      const msg = `*Bill / EMI Reminder:* ${bill.title} (${bill.currency} ${bill.amount}) is due on day ${bill.day_of_month} (${daysLeft === 0 ? "today" : `in ${daysLeft} day(s)`}).`;
+      if (bill.user_id.startsWith("tg:")) {
+        await sendTelegramMessage(bill.user_id.slice(3), msg);
+      } else {
+        await sendWhatsAppMessage(msg, bill.user_id);
+      }
+    }
+  }
+}
+
+async function sendWeeklyReport(): Promise<void> {
+  if (!config.ownerPhone && !config.telegramOwnerId) return;
+  const userIds = [
+    ...(config.ownerPhone ? [getOwnerUserId()] : []),
+    ...(config.telegramOwnerId ? [`tg:${config.telegramOwnerId}`] : []),
+  ];
+
+  // Summarize expenses & reminders across owner's channels
+  let totalDebit = 0;
+  let totalCredit = 0;
+  let completedReminders = 0;
+  const habitLines: string[] = [];
+
+  for (const uid of userIds) {
+    for (const exp of listExpenses(uid, 7)) {
+      if (exp.tx_type === "credit") totalCredit += exp.amount;
+      else totalDebit += exp.amount;
+    }
+    completedReminders += countCompletedRemindersLast7Days(uid);
+    for (const h of listHabits(uid)) {
+      habitLines.push(`• ${h.name}: ${h.streak} day streak`);
+    }
+  }
+
+  const lines = [
+    "*Weekly Sunday Report (Last 7 Days):*",
+    "",
+    `• *Spent (Debit):* INR ${totalDebit.toFixed(2)}`,
+    `• *Received (Credit):* INR ${totalCredit.toFixed(2)}`,
+    `• *Reminders Completed:* ${completedReminders}`,
+  ];
+  if (habitLines.length > 0) {
+    lines.push("", "*Habit Streaks:*", ...habitLines);
+  }
+  await notifyOwner(lines.join("\n"));
+}
+
+export function startScheduler(): void {
+  cron.schedule("* * * * *", () => {
+    void checkDueReminders();
+    void checkDailyHabits();
+  });
+
+  // Daily check at 09:00 for upcoming monthly bills & EMIs
+  cron.schedule(
+    "0 9 * * *",
+    () => {
+      void checkRecurringBills();
+    },
+    { timezone: config.timezone }
+  );
+
+  // Weekly Sunday Report at 20:30
+  cron.schedule(
+    "30 20 * * 0",
+    () => {
+      void sendWeeklyReport();
+    },
+    { timezone: config.timezone }
+  );
+
+  cron.schedule(`*/${config.gmailPollMinutes} * * * *`, () => {
+    void checkNewEmails();
+  });
+
+  cron.schedule("*/5 * * * *", () => {
+    void checkUpcomingCalendarEvents();
+  });
+
+  if (/^\d{2}:\d{2}$/.test(config.morningBriefTime)) {
+    const [hour, minute] = config.morningBriefTime.split(":").map(Number);
+    cron.schedule(
+      `${minute} ${hour} * * *`,
+      () => {
+        void sendMorningBriefing();
+      },
+      { timezone: config.timezone }
+    );
+    console.log(
+      `[Scheduler] Morning briefing scheduled daily at ${config.morningBriefTime} (${config.timezone})`
+    );
+  }
+
+  if (/^\d{2}:\d{2}$/.test(config.eveningDigestTime)) {
+    const [hour, minute] = config.eveningDigestTime.split(":").map(Number);
+    cron.schedule(
+      `${minute} ${hour} * * *`,
+      () => {
+        void sendEveningDigest();
+      },
+      { timezone: config.timezone }
+    );
+    console.log(
+      `[Scheduler] Evening digest scheduled daily at ${config.eveningDigestTime} (${config.timezone})`
+    );
+  }
+
+  console.log("[Scheduler] Background jobs started.");
+}

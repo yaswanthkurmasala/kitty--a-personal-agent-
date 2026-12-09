@@ -1,0 +1,44 @@
+import { clearMessages, listPendingReminders, listPreferences } from "../db/index.js";
+import { runAgent } from "../agent/gemini.js";
+import type { MediaAttachment } from "./client.js";
+
+export async function handleIncomingMessage(
+  userId: string,
+  text: string,
+  media?: MediaAttachment,
+  userName?: string
+): Promise<string> {
+  const lower = text.trim().toLowerCase();
+
+  if (!media && lower === "/reset") {
+    clearMessages(userId);
+    return "Conversation memory cleared. Fresh start!";
+  }
+
+  if (!media && (lower === "/help" || lower === "/start" || lower === "help")) {
+    const reminders = listPendingReminders(userId);
+    const prefs = listPreferences(userId);
+    return [
+      "**Kitty — Your Personal AI Assistant**",
+      "Just chat naturally (text, voice notes, photos, or PDFs) in Telugu, Tenglish, or English!",
+      "",
+      "**What I Can Do:**",
+      "• **Reminders:** _Remind me to call Alex tomorrow at 4 PM_",
+      "• **Gmail & Search:** _Check my unread emails_ / _Which jobs did I apply to?_",
+      "• **Expenses & Dashboard PDF:** _Scan last 30 days bank transactions & send PDF_",
+      "• **Meal & Macro Tracker:** Send a food photo to log calories, protein, carbs & fat",
+      "• **Google Calendar:** _What's on my calendar today?_ / _Book meeting Friday 3 PM_",
+      "• **Personal Vault:** _Save my WiFi password as 12345_ / _What's my WiFi password?_",
+      "• **Habits & Streaks:** _Create a daily habit to drink water at 09:00_",
+      "• **Monthly Bills & EMIs:** _Add monthly current bill on the 20th_",
+      "• **Weather & GPS Pin:** Send your Location pin or ask _What's the weather today?_",
+      "• **YouTube & Link Summarizer:** Send any YouTube or article link to summarize",
+      "• **PC Helper:** _Check PC battery_ / _List Downloads files_ (reply 1, 2, Next, Back)",
+      "",
+      `Active reminders: ${reminders.length} | Saved preferences: ${prefs.length}`,
+      "Shortcuts: `/help` (this list), `/reset` (clear chat history)",
+    ].join("\n");
+  }
+
+  return runAgent(userId, text, media, userName);
+}

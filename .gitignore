@@ -1,0 +1,8 @@
+node_modules/
+dist/
+auth_info/
+data/
+.env
+*.sqlite
+*.db
+google-tokens.json

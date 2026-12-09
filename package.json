@@ -1,0 +1,34 @@
+{
+  "name": "whatsapp-ai-agent",
+  "version": "1.0.0",
+  "description": "Zero-cost personal WhatsApp AI assistant with Gemini, Gmail, Google Calendar, and smart reminders.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "auth:google": "tsx scripts/auth-google.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@whiskeysockets/baileys": "latest",
+    "dotenv": "^16.4.7",
+    "googleapis": "^144.0.0",
+    "html-to-text": "^9.0.5",
+    "node-cron": "^3.0.3",
+    "pdfkit": "^0.21.0",
+    "pino": "^9.6.0",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/html-to-text": "^9.0.4",
+    "@types/node": "^22.10.0",
+    "@types/node-cron": "^3.0.11",
+    "@types/pdfkit": "^0.17.7",
+    "@types/qrcode-terminal": "^0.12.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
