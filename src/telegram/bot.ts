@@ -163,11 +163,18 @@ async function downloadTelegramFile(
   };
 }
 
+let isTelegramStopping = false;
+
+export function stopTelegramBot(): void {
+  isTelegramStopping = true;
+}
+
 export function startTelegramBot(onMessage: IncomingMessageCallback): void {
   if (!config.telegramBotToken) {
     return;
   }
 
+  isTelegramStopping = false;
   let offset = 0;
   console.log("[Telegram] Bot polling started.");
 
@@ -282,6 +289,7 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
   };
 
   const poll = async (): Promise<void> => {
+    if (isTelegramStopping) return;
     try {
       const updates = (await callTelegram("getUpdates", {
         offset,
@@ -299,9 +307,11 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
       await new Promise((r) => setTimeout(r, 3000));
     }
 
-    setImmediate(() => {
-      void poll();
-    });
+    if (!isTelegramStopping) {
+      setImmediate(() => {
+        void poll();
+      });
+    }
   };
 
   void poll();

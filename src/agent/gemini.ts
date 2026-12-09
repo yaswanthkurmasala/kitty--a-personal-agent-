@@ -21,11 +21,16 @@ async function generateWithRetry(
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await ai.models.generateContent(params);
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Gemini API request timed out after 35s")), 35_000)
+      );
+      return await Promise.race([ai.models.generateContent(params), timeoutPromise]);
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = /429|503|rate|quota|overloaded|fetch failed|ECONNRESET/i.test(msg);
+      const isTransient = /429|503|rate|quota|overloaded|fetch failed|ECONNRESET|timed out/i.test(
+        msg
+      );
       if (!isTransient || attempt === maxAttempts) throw err;
       await new Promise((r) => setTimeout(r, attempt * 1500));
     }

@@ -2,7 +2,7 @@ import http from "node:http";
 import { config, validateCoreConfig } from "./config.js";
 import { initDatabase } from "./db/index.js";
 import { startScheduler } from "./scheduler/jobs.js";
-import { startTelegramBot } from "./telegram/bot.js";
+import { startTelegramBot, stopTelegramBot } from "./telegram/bot.js";
 import { startWhatsAppClient } from "./whatsapp/client.js";
 import { handleIncomingMessage } from "./whatsapp/handler.js";
 
@@ -33,6 +33,17 @@ async function main(): Promise<void> {
   startTelegramBot(handleIncomingMessage);
   startScheduler();
 }
+
+process.on("SIGTERM", () => {
+  console.log("[Process] SIGTERM received, shutting down Telegram polling cleanly...");
+  stopTelegramBot();
+  setTimeout(() => process.exit(0), 500);
+});
+
+process.on("SIGINT", () => {
+  stopTelegramBot();
+  process.exit(0);
+});
 
 process.on("unhandledRejection", (reason) => {
   console.error("[Process] Unhandled promise rejection (kept alive):", reason);

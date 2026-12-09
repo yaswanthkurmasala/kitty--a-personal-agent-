@@ -31,6 +31,24 @@ import {
 } from "../telegram/bot.js";
 import { sendReminderCard, sendWhatsAppMessage } from "../whatsapp/client.js";
 
+const lastErrorAlertAt = new Map<string, number>();
+
+async function notifyBackgroundError(jobName: string, err: unknown): Promise<void> {
+  const now = Date.now();
+  const prev = lastErrorAlertAt.get(jobName) ?? 0;
+  // Rate-limit to once every 15 minutes per job so we notify without spamming
+  if (now - prev < 15 * 60 * 1000) return;
+  lastErrorAlertAt.set(jobName, now);
+
+  const reason = err instanceof Error ? err.message : String(err);
+  if (config.telegramBotToken && config.telegramOwnerId) {
+    await sendTelegramMessage(
+      config.telegramOwnerId,
+      `⚠️ **Background Error (${jobName}):** ${reason.slice(0, 220)}`
+    ).catch(() => {});
+  }
+}
+
 function getOwnerUserId(): string {
   return `${config.ownerPhone}@s.whatsapp.net`;
 }
@@ -199,6 +217,7 @@ async function checkNewEmails(): Promise<void> {
     }
   } catch (err) {
     console.error("[Gmail] Watcher error:", err);
+    await notifyBackgroundError("Gmail Watcher", err);
   }
 }
 
@@ -229,6 +248,7 @@ async function checkUpcomingCalendarEvents(): Promise<void> {
     }
   } catch (err) {
     console.error("[Calendar] Sync error:", err);
+    await notifyBackgroundError("Calendar Sync", err);
   }
 }
 
