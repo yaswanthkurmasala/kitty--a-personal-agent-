@@ -72,8 +72,8 @@ export async function sendWhatsAppDocument(
     target = `${target.replace(/\D/g, "")}@s.whatsapp.net`;
   }
 
-  if (config.whatsappProvider === "cloud" || !sock) {
-    console.warn("[WhatsApp] Document sending requires active Baileys socket.");
+  if (config.whatsappProvider === "cloud" || !sock || !isWhatsAppReady) {
+    console.warn("[WhatsApp] Document sending skipped: socket not ready.");
     return;
   }
 
