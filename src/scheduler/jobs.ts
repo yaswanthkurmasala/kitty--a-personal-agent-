@@ -38,12 +38,20 @@ function getOwnerUserId(): string {
 async function notifyOwner(text: string): Promise<void> {
   const ownerId = getOwnerUserId();
   if (config.ownerPhone) {
-    await sendWhatsAppMessage(text, ownerId);
-    await addMessage(ownerId, "model", text);
+    try {
+      await sendWhatsAppMessage(text, ownerId);
+      await addMessage(ownerId, "model", text);
+    } catch (err) {
+      console.warn("[Notify] WhatsApp notify failed:", err instanceof Error ? err.message : err);
+    }
   }
   if (config.telegramBotToken && config.telegramOwnerId) {
-    await sendTelegramMessage(config.telegramOwnerId, text);
-    await addMessage(`tg:${config.telegramOwnerId}`, "model", text);
+    try {
+      await sendTelegramMessage(config.telegramOwnerId, text);
+      await addMessage(`tg:${config.telegramOwnerId}`, "model", text);
+    } catch (err) {
+      console.warn("[Notify] Telegram notify failed:", err instanceof Error ? err.message : err);
+    }
   }
 }
 

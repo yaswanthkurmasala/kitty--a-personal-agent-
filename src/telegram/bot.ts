@@ -13,6 +13,7 @@ async function callTelegram(method: string, body: Record<string, unknown>): Prom
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(35_000),
   });
   const json = (await res.json()) as { ok: boolean; result?: any; description?: string };
   if (!json.ok) {
@@ -170,6 +171,116 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
   let offset = 0;
   console.log("[Telegram] Bot polling started.");
 
+  const handleUpdate = async (upd: any): Promise<void> => {
+    if (upd.callback_query) {
+      const cb = upd.callback_query;
+      const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? "");
+      const senderId = String(cb.from?.id ?? "");
+      if (!chatId) return;
+      if (!config.publicMode && config.telegramOwnerId && senderId !== config.telegramOwnerId) {
+        return;
+      }
+
+      await callTelegram("answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {});
+      const dataText = String(cb.data ?? "");
+      try {
+        const reply = await onMessage(`tg:${chatId}`, dataText, undefined, cb.from?.first_name);
+        if (reply.trim()) {
+          await sendTelegramMessage(chatId, reply.trim());
+        }
+      } catch (msgErr) {
+        const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
+        console.error("[Telegram] Callback error:", msgErr);
+        await sendTelegramMessage(chatId, `⚠️ Error: ${reason.slice(0, 220)}`).catch(() => {});
+      }
+      return;
+    }
+
+    const msg = upd.message;
+    if (!msg) return;
+
+    const chatId = String(msg.chat?.id ?? "");
+    const senderId = String(msg.from?.id ?? "");
+    const userName: string | undefined = msg.from?.first_name;
+    if (!chatId) return;
+
+    if (!config.publicMode) {
+      if (!config.telegramOwnerId) {
+        console.log(
+          `[Telegram] Received message from user ID ${senderId}. Set TELEGRAM_OWNER_ID=${senderId} in .env.`
+        );
+        await sendTelegramMessage(
+          chatId,
+          `Your Telegram User ID is: ${senderId}\nAdd TELEGRAM_OWNER_ID=${senderId} to .env and restart to enable private access.`
+        );
+        return;
+      }
+      if (senderId !== config.telegramOwnerId) {
+        return;
+      }
+    }
+
+    const text = String(msg.text ?? msg.caption ?? "");
+    if (msg.location) {
+      const { latitude, longitude } = msg.location as { latitude: number; longitude: number };
+      await upsertPreference(`tg:${chatId}`, "weather_coords", `${latitude},${longitude}`);
+      const w = await getWeatherForCity(undefined, { latitude, longitude });
+      await sendTelegramMessage(
+        chatId,
+        w
+          ? `Location saved! Here's your local weather:\n${w.summary}`
+          : "Location saved! I'll use this for your weather updates."
+      );
+      return;
+    }
+
+    try {
+      let media: MediaAttachment | undefined;
+
+      if (msg.voice?.file_id) {
+        media = await downloadTelegramFile(
+          msg.voice.file_id,
+          msg.voice.mime_type || "audio/ogg",
+          "audio"
+        );
+      } else if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+        const largest = msg.photo[msg.photo.length - 1];
+        media = await downloadTelegramFile(largest.file_id, "image/jpeg", "image");
+      } else if (
+        msg.document?.file_id &&
+        (msg.document.mime_type === "application/pdf" ||
+          msg.document.mime_type?.startsWith("text/"))
+      ) {
+        media = await downloadTelegramFile(
+          msg.document.file_id,
+          msg.document.mime_type || "application/pdf",
+          "document"
+        );
+      }
+
+      if (!text.trim() && !media) return;
+
+      await callTelegram("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
+      const reply = await onMessage(`tg:${chatId}`, text.trim(), media, userName);
+      if (reply.trim()) {
+        await sendTelegramMessage(chatId, reply.trim());
+        if (media?.kind === "audio") {
+          const voiceBuf = await synthesizeVoiceReply(reply.trim());
+          if (voiceBuf) {
+            await sendTelegramVoice(chatId, voiceBuf).catch(() => {});
+          }
+        }
+      }
+    } catch (msgErr) {
+      const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
+      console.error("[Telegram] Message handling error:", msgErr);
+      await sendTelegramMessage(
+        chatId,
+        `⚠️ Something went wrong: ${reason.slice(0, 220)}`
+      ).catch(() => {});
+    }
+  };
+
   const poll = async (): Promise<void> => {
     try {
       const updates = (await callTelegram("getUpdates", {
@@ -180,111 +291,8 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
 
       for (const upd of updates) {
         offset = upd.update_id + 1;
-
-        if (upd.callback_query) {
-          const cb = upd.callback_query;
-          const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? "");
-          const senderId = String(cb.from?.id ?? "");
-          if (!chatId) continue;
-          if (!config.publicMode && config.telegramOwnerId && senderId !== config.telegramOwnerId) {
-            continue;
-          }
-
-          await callTelegram("answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {});
-          const dataText = String(cb.data ?? "");
-          try {
-            const reply = await onMessage(`tg:${chatId}`, dataText, undefined, cb.from?.first_name);
-            if (reply.trim()) {
-              await sendTelegramMessage(chatId, reply.trim());
-            }
-          } catch (msgErr) {
-            const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
-            console.error("[Telegram] Callback error:", msgErr);
-            await sendTelegramMessage(chatId, `⚠️ Error: ${reason.slice(0, 220)}`).catch(() => {});
-          }
-          continue;
-        }
-
-        const msg = upd.message;
-        if (!msg) continue;
-
-        const chatId = String(msg.chat?.id ?? "");
-        const senderId = String(msg.from?.id ?? "");
-        const userName: string | undefined = msg.from?.first_name;
-        if (!chatId) continue;
-
-        if (!config.publicMode) {
-          if (!config.telegramOwnerId) {
-            console.log(`[Telegram] Received message from user ID ${senderId}. Set TELEGRAM_OWNER_ID=${senderId} in .env.`);
-            await sendTelegramMessage(
-              chatId,
-              `Your Telegram User ID is: ${senderId}\nAdd TELEGRAM_OWNER_ID=${senderId} to .env and restart to enable private access.`
-            );
-            continue;
-          }
-          if (senderId !== config.telegramOwnerId) {
-            continue;
-          }
-        }
-
-        const text = String(msg.text ?? msg.caption ?? "");
-        if (msg.location) {
-          const { latitude, longitude } = msg.location as { latitude: number; longitude: number };
-          await upsertPreference(`tg:${chatId}`, "weather_coords", `${latitude},${longitude}`);
-          const w = await getWeatherForCity(undefined, { latitude, longitude });
-          await sendTelegramMessage(
-            chatId,
-            w
-              ? `Location saved! Here's your local weather:\n${w.summary}`
-              : "Location saved! I'll use this for your weather updates."
-          );
-          continue;
-        }
-        try {
-          let media: MediaAttachment | undefined;
-
-          if (msg.voice?.file_id) {
-            media = await downloadTelegramFile(
-              msg.voice.file_id,
-              msg.voice.mime_type || "audio/ogg",
-              "audio"
-            );
-          } else if (Array.isArray(msg.photo) && msg.photo.length > 0) {
-            const largest = msg.photo[msg.photo.length - 1];
-            media = await downloadTelegramFile(largest.file_id, "image/jpeg", "image");
-          } else if (
-            msg.document?.file_id &&
-            (msg.document.mime_type === "application/pdf" ||
-              msg.document.mime_type?.startsWith("text/"))
-          ) {
-            media = await downloadTelegramFile(
-              msg.document.file_id,
-              msg.document.mime_type || "application/pdf",
-              "document"
-            );
-          }
-
-          if (!text.trim() && !media) continue;
-
-          await callTelegram("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
-          const reply = await onMessage(`tg:${chatId}`, text.trim(), media, userName);
-          if (reply.trim()) {
-            await sendTelegramMessage(chatId, reply.trim());
-            if (media?.kind === "audio") {
-              const voiceBuf = await synthesizeVoiceReply(reply.trim());
-              if (voiceBuf) {
-                await sendTelegramVoice(chatId, voiceBuf).catch(() => {});
-              }
-            }
-          }
-        } catch (msgErr) {
-          const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
-          console.error("[Telegram] Message handling error:", msgErr);
-          await sendTelegramMessage(
-            chatId,
-            `⚠️ Something went wrong: ${reason.slice(0, 220)}`
-          ).catch(() => {});
-        }
+        // Run each update concurrently so slow tools don't block new messages
+        void handleUpdate(upd).catch((err) => console.error("[Telegram] Unhandled update error:", err));
       }
     } catch (err) {
       console.error("[Telegram] Polling error:", err);

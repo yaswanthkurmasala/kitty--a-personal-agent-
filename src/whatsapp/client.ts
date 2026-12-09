@@ -17,6 +17,7 @@ import {
 } from "./cloudApi.js";
 
 let sock: WASocket | null = null;
+let isWhatsAppReady = false;
 const sentMessageIds = new Set<string>();
 
 export function isBotSentMessage(id?: string | null): boolean {
@@ -38,18 +39,22 @@ export async function sendWhatsAppMessage(text: string, targetUserId?: string): 
     return;
   }
 
-  if (!sock) {
+  if (!sock || !isWhatsAppReady) {
     console.warn("[WhatsApp] Socket not ready; message skipped:", text.slice(0, 60));
     return;
   }
 
-  const sent = await sock.sendMessage(target, { text });
-  if (sent?.key?.id) {
-    sentMessageIds.add(sent.key.id);
-    if (sentMessageIds.size > 500) {
-      const first = sentMessageIds.values().next().value;
-      if (first) sentMessageIds.delete(first);
+  try {
+    const sent = await sock.sendMessage(target, { text });
+    if (sent?.key?.id) {
+      sentMessageIds.add(sent.key.id);
+      if (sentMessageIds.size > 500) {
+        const first = sentMessageIds.values().next().value;
+        if (first) sentMessageIds.delete(first);
+      }
     }
+  } catch (err) {
+    console.warn("[WhatsApp] Failed to send message:", err instanceof Error ? err.message : err);
   }
 }
 
@@ -183,12 +188,15 @@ export async function startWhatsAppClient(onMessage: IncomingMessageCallback): P
     }
 
     if (connection === "open") {
+      isWhatsAppReady = true;
       console.log(
         `[WhatsApp] Connected and ready! (mode=${config.publicMode ? "PUBLIC" : "OWNER-ONLY"})`
       );
     }
 
     if (connection === "close") {
+      isWhatsAppReady = false;
+      sock = null;
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })
         ?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
