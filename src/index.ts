@@ -1,4 +1,7 @@
+import dns from "node:dns";
 import http from "node:http";
+
+dns.setDefaultResultOrder("ipv4first");
 import { config, validateCoreConfig } from "./config.js";
 import { initDatabase } from "./db/index.js";
 import { startScheduler } from "./scheduler/jobs.js";
