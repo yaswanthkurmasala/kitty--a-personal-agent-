@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import type http from "node:http";
 import { config } from "../config.js";
 import { upsertPreference } from "../db/index.js";
 import { synthesizeVoiceReply } from "../services/tts.js";
@@ -8,7 +10,12 @@ function tgApiUrl(method: string): string {
   return `https://api.telegram.org/bot${config.telegramBotToken}/${method}`;
 }
 
-async function callTelegram(
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.name} ${err.message} ${(err as any).cause?.code ?? ""}` : String(err);
+  return /ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|fetch failed|UND_ERR_CONNECT_TIMEOUT/i.test(msg);
+}
+
+async function callTelegramOnce(
   method: string,
   body: Record<string, unknown>,
   externalSignal?: AbortSignal
@@ -23,11 +30,49 @@ async function callTelegram(
     body: JSON.stringify(body),
     signal,
   });
-  const json = (await res.json()) as { ok: boolean; result?: any; description?: string };
+  const json = (await res.json()) as {
+    ok: boolean;
+    result?: any;
+    description?: string;
+    error_code?: number;
+    parameters?: { retry_after?: number };
+  };
   if (!json.ok) {
-    throw new Error(`Telegram API ${method} failed: ${json.description || res.status}`);
+    const err = new Error(`Telegram API ${method} failed: ${json.description || res.status}`) as Error & {
+      status?: number;
+      retryAfter?: number;
+    };
+    err.status = json.error_code ?? res.status;
+    err.retryAfter = json.parameters?.retry_after;
+    throw err;
   }
   return json.result;
+}
+
+async function callTelegram(
+  method: string,
+  body: Record<string, unknown>,
+  externalSignal?: AbortSignal,
+  retries = 2
+): Promise<any> {
+  if (method === "getUpdates") {
+    return callTelegramOnce(method, body, externalSignal);
+  }
+  let attempt = 0;
+  while (true) {
+    try {
+      return await callTelegramOnce(method, body, externalSignal);
+    } catch (err) {
+      if (externalSignal?.aborted || attempt >= retries) throw err;
+      const retryAfter = (err as { retryAfter?: number })?.retryAfter;
+      const status = (err as { status?: number })?.status;
+      const shouldRetry = status === 429 || isTransientNetworkError(err);
+      if (!shouldRetry) throw err;
+      attempt += 1;
+      const delayMs = retryAfter ? Math.min(retryAfter, 10) * 1000 : 1000 * attempt;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
 }
 
 const userQueues = new Map<string, Promise<void>>();
@@ -65,10 +110,26 @@ function markdownToTelegramHtml(text: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
-  return escaped
+
+  const placeholders: string[] = [];
+  const hold = (html: string): string => {
+    const idx = placeholders.push(html) - 1;
+    return `\u0000TGPH${idx}\u0000`;
+  };
+
+  let out = escaped.replace(/```(?:\w+)?\n?([\s\S]*?)```/g, (_m, code) =>
+    hold(`<pre><code>${code.trimEnd()}</code></pre>`)
+  );
+  out = out.replace(/`([^`\n]+?)`/g, (_m, code) => hold(`<code>${code}</code>`));
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
+    hold(`<a href="${url}">${label}</a>`)
+  );
+  out = out
+    .replace(/^#{1,3}\s+(.+)$/gm, "<b>$1</b>")
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
-    .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s.,!?;:)]|$)/g, "$1<b>$2</b>")
-    .replace(/`([^`\n]+?)`/g, "<code>$1</code>");
+    .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s.,!?;:)]|$)/g, "$1<b>$2</b>");
+
+  return out.replace(/\u0000TGPH(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)] ?? "");
 }
 
 export async function sendTelegramMessage(chatId: string, text: string): Promise<void> {
@@ -223,9 +284,245 @@ async function downloadTelegramFile(
 
 let isTelegramStopping = false;
 let pollAbortController: AbortController | null = null;
+let activeOnMessage: IncomingMessageCallback | null = null;
+const seenUpdateIds = new Set<number>();
+
+function markUpdateSeen(updateId: unknown): boolean {
+  if (typeof updateId !== "number") return false;
+  if (seenUpdateIds.has(updateId)) return true;
+  seenUpdateIds.add(updateId);
+  if (seenUpdateIds.size > 500) {
+    const oldest = seenUpdateIds.values().next().value;
+    if (oldest !== undefined) seenUpdateIds.delete(oldest);
+  }
+  return false;
+}
+
+function getWebhookSecret(): string {
+  if (config.telegramWebhookSecret) return config.telegramWebhookSecret;
+  if (!config.telegramBotToken) return "";
+  return crypto.createHash("sha256").update(config.telegramBotToken).digest("hex").slice(0, 32);
+}
+
+function resolveWebhookUrl(): string {
+  const raw = config.telegramWebhookUrl.trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  return raw.endsWith("/telegram/webhook") ? raw : `${raw}/telegram/webhook`;
+}
+
+function startTypingHeartbeat(chatId: string, action: "typing" | "upload_voice" = "typing"): () => void {
+  let stopped = false;
+  const sendAction = () => {
+    if (stopped || isTelegramStopping) return;
+    void callTelegram("sendChatAction", { chat_id: chatId, action }, undefined, 0).catch(() => {});
+  };
+  sendAction();
+  const timer = setInterval(sendAction, 4_000);
+  timer.unref?.();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
+async function processTelegramUpdate(upd: any, onMessage: IncomingMessageCallback): Promise<void> {
+  if (markUpdateSeen(upd?.update_id)) return;
+
+  if (upd.callback_query) {
+    const cb = upd.callback_query;
+    const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? "");
+    const senderId = String(cb.from?.id ?? "");
+    if (!chatId) return;
+    if (!config.publicMode && (!config.telegramOwnerId || senderId !== config.telegramOwnerId)) {
+      return;
+    }
+
+    await callTelegram("answerCallbackQuery", { callback_query_id: cb.id }, undefined, 0).catch(() => {});
+    const dataText = String(cb.data ?? "");
+    const stopTyping = startTypingHeartbeat(chatId);
+    try {
+      const reply = await onMessage(`tg:${chatId}`, dataText, undefined, cb.from?.first_name);
+      if (reply.trim()) {
+        await sendTelegramMessage(chatId, reply.trim());
+      }
+    } catch (msgErr) {
+      const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
+      console.error("[Telegram] Callback error:", msgErr);
+      await sendTelegramMessage(chatId, `⚠️ Error: ${reason.slice(0, 220)}`).catch(() => {});
+    } finally {
+      stopTyping();
+    }
+    return;
+  }
+
+  const msg = upd.message;
+  if (!msg) return;
+
+  const chatId = String(msg.chat?.id ?? "");
+  const senderId = String(msg.from?.id ?? "");
+  const userName: string | undefined = msg.from?.first_name;
+  if (!chatId) return;
+
+  if (!config.publicMode) {
+    if (!config.telegramOwnerId) {
+      console.log(
+        `[Telegram] Received message from user ID ${senderId}. Set TELEGRAM_OWNER_ID=${senderId} in .env.`
+      );
+      await sendTelegramMessage(
+        chatId,
+        `Your Telegram User ID is: ${senderId}\nAdd TELEGRAM_OWNER_ID=${senderId} to .env and restart to enable private access.`
+      );
+      return;
+    }
+    if (senderId !== config.telegramOwnerId) {
+      return;
+    }
+  }
+
+  let text = String(msg.text ?? msg.caption ?? "");
+  if (/^\/start(?:\s|$)/i.test(text.trim())) {
+    text = "/help";
+  }
+
+  if (msg.location) {
+    const { latitude, longitude } = msg.location as { latitude: number; longitude: number };
+    await upsertPreference(`tg:${chatId}`, "weather_coords", `${latitude},${longitude}`);
+    const w = await getWeatherForCity(undefined, { latitude, longitude });
+    await sendTelegramMessage(
+      chatId,
+      w
+        ? `Location saved! Here's your local weather:\n${w.summary}`
+        : "Location saved! I'll use this for your weather updates."
+    );
+    return;
+  }
+
+  const hasDownloadableMedia = Boolean(
+    msg.voice?.file_id ||
+      (Array.isArray(msg.photo) && msg.photo.length > 0) ||
+      (msg.document?.file_id &&
+        (msg.document.mime_type === "application/pdf" ||
+          msg.document.mime_type?.startsWith("text/")))
+  );
+  if (!text.trim() && !hasDownloadableMedia) return;
+
+  const stopTyping = startTypingHeartbeat(chatId);
+  try {
+    let media: MediaAttachment | undefined;
+
+    if (msg.voice?.file_id) {
+      media = await downloadTelegramFile(
+        msg.voice.file_id,
+        msg.voice.mime_type || "audio/ogg",
+        "audio"
+      );
+    } else if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+      const largest = msg.photo[msg.photo.length - 1];
+      media = await downloadTelegramFile(largest.file_id, "image/jpeg", "image");
+    } else if (
+      msg.document?.file_id &&
+      (msg.document.mime_type === "application/pdf" ||
+        msg.document.mime_type?.startsWith("text/"))
+    ) {
+      media = await downloadTelegramFile(
+        msg.document.file_id,
+        msg.document.mime_type || "application/pdf",
+        "document"
+      );
+    }
+
+    if (!text.trim() && !media) return;
+
+    const reply = await onMessage(`tg:${chatId}`, text.trim(), media, userName);
+    if (reply.trim()) {
+      await sendTelegramMessage(chatId, reply.trim());
+      if (media?.kind === "audio") {
+        const voiceBuf = await synthesizeVoiceReply(reply.trim());
+        if (voiceBuf) {
+          await sendTelegramVoice(chatId, voiceBuf).catch(() => {});
+        }
+      }
+    }
+  } catch (msgErr) {
+    const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
+    console.error("[Telegram] Message handling error:", msgErr);
+    await sendTelegramMessage(
+      chatId,
+      `⚠️ Something went wrong: ${reason.slice(0, 220)}`
+    ).catch(() => {});
+  } finally {
+    stopTyping();
+  }
+}
+
+function dispatchTelegramUpdate(upd: any, onMessage: IncomingMessageCallback): void {
+  const queueKey = String(
+    upd.message?.chat?.id ??
+      upd.callback_query?.message?.chat?.id ??
+      upd.callback_query?.from?.id ??
+      "global"
+  );
+  // Process different chats concurrently; serialize per chat so history/tools never race
+  enqueueForUser(queueKey, () =>
+    processTelegramUpdate(upd, onMessage).catch((err) =>
+      console.error("[Telegram] Unhandled update error:", err)
+    )
+  );
+}
+
+export function handleTelegramWebhookRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): void {
+  if (!config.telegramBotToken || !activeOnMessage) {
+    res.writeHead(503);
+    res.end("Telegram bot not ready");
+    return;
+  }
+
+  const expectedSecret = getWebhookSecret();
+  const headerSecret = String(req.headers["x-telegram-bot-api-secret-token"] ?? "");
+  if (expectedSecret && headerSecret !== expectedSecret) {
+    res.writeHead(401);
+    res.end("Unauthorized");
+    return;
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let aborted = false;
+
+  req.on("data", (chunk: Buffer) => {
+    totalBytes += chunk.length;
+    if (totalBytes > 1_048_576) {
+      aborted = true;
+      res.writeHead(413);
+      res.end("Payload too large");
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+
+  req.on("end", () => {
+    if (aborted) return;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end('{"ok":true}');
+
+    try {
+      const upd = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (activeOnMessage) {
+        dispatchTelegramUpdate(upd, activeOnMessage);
+      }
+    } catch (err) {
+      console.error("[Telegram] Invalid webhook JSON:", err);
+    }
+  });
+}
 
 export function stopTelegramBot(): void {
   isTelegramStopping = true;
+  activeOnMessage = null;
   pollAbortController?.abort();
   pollAbortController = null;
 }
@@ -236,159 +533,99 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
   }
 
   isTelegramStopping = false;
-  let offset = 0;
-  console.log("[Telegram] Bot polling started.");
+  activeOnMessage = onMessage;
 
-  const handleUpdate = async (upd: any): Promise<void> => {
-    if (upd.callback_query) {
-      const cb = upd.callback_query;
-      const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? "");
-      const senderId = String(cb.from?.id ?? "");
-      if (!chatId) return;
-      if (!config.publicMode && (!config.telegramOwnerId || senderId !== config.telegramOwnerId)) {
-        return;
-      }
+  void callTelegram("setMyCommands", {
+    commands: [
+      { command: "help", description: "Show all Kitty features & commands" },
+      { command: "expenses", description: "Check recent expenses & summary" },
+      { command: "reminders", description: "View pending reminders" },
+      { command: "habits", description: "Check daily habits & streaks" },
+      { command: "weather", description: "Get local weather forecast" },
+      { command: "reset", description: "Clear conversation memory" },
+    ],
+  }).catch((err) => {
+    console.warn("[Telegram] setMyCommands warning:", err instanceof Error ? err.message : err);
+  });
 
-      await callTelegram("answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {});
-      const dataText = String(cb.data ?? "");
+  const startPolling = (): void => {
+    let offset = 0;
+    let consecutiveErrors = 0;
+    console.log("[Telegram] Bot polling started.");
+
+    const poll = async (): Promise<void> => {
+      if (isTelegramStopping) return;
+      pollAbortController = new AbortController();
       try {
-        const reply = await onMessage(`tg:${chatId}`, dataText, undefined, cb.from?.first_name);
-        if (reply.trim()) {
-          await sendTelegramMessage(chatId, reply.trim());
+        const updates = (await callTelegram(
+          "getUpdates",
+          {
+            offset,
+            timeout: 25,
+            allowed_updates: ["message", "callback_query"],
+          },
+          pollAbortController.signal
+        )) as Array<any>;
+
+        consecutiveErrors = 0;
+        for (const upd of updates) {
+          offset = upd.update_id + 1;
+          dispatchTelegramUpdate(upd, onMessage);
         }
-      } catch (msgErr) {
-        const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
-        console.error("[Telegram] Callback error:", msgErr);
-        await sendTelegramMessage(chatId, `⚠️ Error: ${reason.slice(0, 220)}`).catch(() => {});
-      }
-      return;
-    }
-
-    const msg = upd.message;
-    if (!msg) return;
-
-    const chatId = String(msg.chat?.id ?? "");
-    const senderId = String(msg.from?.id ?? "");
-    const userName: string | undefined = msg.from?.first_name;
-    if (!chatId) return;
-
-    if (!config.publicMode) {
-      if (!config.telegramOwnerId) {
-        console.log(
-          `[Telegram] Received message from user ID ${senderId}. Set TELEGRAM_OWNER_ID=${senderId} in .env.`
-        );
-        await sendTelegramMessage(
-          chatId,
-          `Your Telegram User ID is: ${senderId}\nAdd TELEGRAM_OWNER_ID=${senderId} to .env and restart to enable private access.`
-        );
-        return;
-      }
-      if (senderId !== config.telegramOwnerId) {
-        return;
-      }
-    }
-
-    const text = String(msg.text ?? msg.caption ?? "");
-    if (msg.location) {
-      const { latitude, longitude } = msg.location as { latitude: number; longitude: number };
-      await upsertPreference(`tg:${chatId}`, "weather_coords", `${latitude},${longitude}`);
-      const w = await getWeatherForCity(undefined, { latitude, longitude });
-      await sendTelegramMessage(
-        chatId,
-        w
-          ? `Location saved! Here's your local weather:\n${w.summary}`
-          : "Location saved! I'll use this for your weather updates."
-      );
-      return;
-    }
-
-    try {
-      let media: MediaAttachment | undefined;
-
-      if (msg.voice?.file_id) {
-        media = await downloadTelegramFile(
-          msg.voice.file_id,
-          msg.voice.mime_type || "audio/ogg",
-          "audio"
-        );
-      } else if (Array.isArray(msg.photo) && msg.photo.length > 0) {
-        const largest = msg.photo[msg.photo.length - 1];
-        media = await downloadTelegramFile(largest.file_id, "image/jpeg", "image");
-      } else if (
-        msg.document?.file_id &&
-        (msg.document.mime_type === "application/pdf" ||
-          msg.document.mime_type?.startsWith("text/"))
-      ) {
-        media = await downloadTelegramFile(
-          msg.document.file_id,
-          msg.document.mime_type || "application/pdf",
-          "document"
-        );
-      }
-
-      if (!text.trim() && !media) return;
-
-      await callTelegram("sendChatAction", { chat_id: chatId, action: "typing" }).catch(() => {});
-      const reply = await onMessage(`tg:${chatId}`, text.trim(), media, userName);
-      if (reply.trim()) {
-        await sendTelegramMessage(chatId, reply.trim());
-        if (media?.kind === "audio") {
-          const voiceBuf = await synthesizeVoiceReply(reply.trim());
-          if (voiceBuf) {
-            await sendTelegramVoice(chatId, voiceBuf).catch(() => {});
-          }
+      } catch (err) {
+        if (isTelegramStopping || (err instanceof Error && err.name === "AbortError")) {
+          return;
         }
+        consecutiveErrors += 1;
+        const backoffMs = Math.min(30_000, 2_000 * Math.pow(2, Math.min(consecutiveErrors - 1, 4)));
+        if (isTransientNetworkError(err)) {
+          console.warn(
+            `[Telegram] Transient polling network error (retry in ${backoffMs / 1000}s): ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        } else {
+          console.error("[Telegram] Polling error:", err);
+        }
+        await new Promise((r) => setTimeout(r, backoffMs));
+      } finally {
+        pollAbortController = null;
       }
-    } catch (msgErr) {
-      const reason = msgErr instanceof Error ? msgErr.message : String(msgErr);
-      console.error("[Telegram] Message handling error:", msgErr);
-      await sendTelegramMessage(
-        chatId,
-        `⚠️ Something went wrong: ${reason.slice(0, 220)}`
-      ).catch(() => {});
-    }
+
+      if (!isTelegramStopping) {
+        setImmediate(() => {
+          void poll();
+        });
+      }
+    };
+
+    void poll();
   };
 
-  const poll = async (): Promise<void> => {
-    if (isTelegramStopping) return;
-    pollAbortController = new AbortController();
-    try {
-      const updates = (await callTelegram(
-        "getUpdates",
-        {
-          offset,
-          timeout: 25,
-          allowed_updates: ["message", "callback_query"],
-        },
-        pollAbortController.signal
-      )) as Array<any>;
-
-      for (const upd of updates) {
-        offset = upd.update_id + 1;
-        const queueKey = String(
-          upd.message?.chat?.id ?? upd.callback_query?.message?.chat?.id ?? upd.callback_query?.from?.id ?? "global"
+  const webhookUrl = resolveWebhookUrl();
+  if (webhookUrl) {
+    void callTelegram("setWebhook", {
+      url: webhookUrl,
+      secret_token: getWebhookSecret(),
+      allowed_updates: ["message", "callback_query"],
+      drop_pending_updates: false,
+    })
+      .then(() => {
+        console.log(`[Telegram] Webhook active at ${webhookUrl}`);
+      })
+      .catch((err) => {
+        console.warn(
+          "[Telegram] setWebhook failed, falling back to polling:",
+          err instanceof Error ? err.message : err
         );
-        // Process different chats concurrently; serialize per chat so history/tools never race
-        enqueueForUser(queueKey, () =>
-          handleUpdate(upd).catch((err) => console.error("[Telegram] Unhandled update error:", err))
-        );
-      }
-    } catch (err) {
-      if (isTelegramStopping || (err instanceof Error && err.name === "AbortError")) {
-        return;
-      }
-      console.error("[Telegram] Polling error:", err);
-      await new Promise((r) => setTimeout(r, 3000));
-    } finally {
-      pollAbortController = null;
-    }
-
-    if (!isTelegramStopping) {
-      setImmediate(() => {
-        void poll();
+        startPolling();
       });
-    }
-  };
+    return;
+  }
 
-  void poll();
+  void callTelegram("deleteWebhook", { drop_pending_updates: false })
+    .catch(() => {})
+    .finally(() => {
+      if (!isTelegramStopping) startPolling();
+    });
 }

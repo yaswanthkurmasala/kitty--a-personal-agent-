@@ -5,7 +5,7 @@ dns.setDefaultResultOrder("ipv4first");
 import { config, validateCoreConfig } from "./config.js";
 import { closeDatabase, initDatabase } from "./db/index.js";
 import { startScheduler } from "./scheduler/jobs.js";
-import { startTelegramBot, stopTelegramBot } from "./telegram/bot.js";
+import { handleTelegramWebhookRequest, startTelegramBot, stopTelegramBot } from "./telegram/bot.js";
 import { startWhatsAppClient, stopWhatsAppClient } from "./whatsapp/client.js";
 import { stopCloudWebhookServer } from "./whatsapp/cloudApi.js";
 import { handleIncomingMessage } from "./whatsapp/handler.js";
@@ -16,7 +16,12 @@ function startHealthServer(): void {
   if (config.whatsappProvider === "cloud") return;
   const port = Number(process.env.PORT) || 7860;
   const server = http.createServer((req, res) => {
-    if (req.url === "/health" || req.url === "/") {
+    const pathname = (req.url || "/").split("?")[0];
+    if (req.method === "POST" && pathname === "/telegram/webhook") {
+      handleTelegramWebhookRequest(req, res);
+      return;
+    }
+    if (pathname === "/health" || pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok", agent: "Kitty" }));
       return;
