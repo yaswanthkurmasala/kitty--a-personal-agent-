@@ -26,13 +26,15 @@ import {
   updatePriceWatchLastPrice,
 } from "../db/index.js";
 import { analyzeIncomingEmail } from "../agent/gemini.js";
+import { computeMonthlyBudgetStatus } from "../agent/tools.js";
 import { createCalendarEvent, listUpcomingCalendarEvents } from "../services/calendar.js";
 import { fetchUnreadEmails } from "../services/gmail.js";
-import { fetchNewsHeadlines, fetchProductPrice } from "../services/smartFeatures.js";
+import { fetchNewsHeadlines, fetchProductPrice, generateExpenseChartImage } from "../services/smartFeatures.js";
 import { getWeatherForCity } from "../services/weather.js";
 import {
   sendTelegramHabitCard,
   sendTelegramMessage,
+  sendTelegramPhoto,
   sendTelegramReminderCard,
 } from "../telegram/bot.js";
 import { sendReminderCard, sendWhatsAppMessage } from "../whatsapp/client.js";
@@ -188,6 +190,14 @@ async function checkNewEmails(): Promise<void> {
           source: "email",
         });
         lines.push("", `_Logged ${txType}: ${exp.currency} ${exp.amount} (${exp.merchant})._`);
+        if (txType === "debit") {
+          const budget = await computeMonthlyBudgetStatus(ownerId);
+          if (budget && budget.alertLevel !== "none") {
+            lines.push(
+              `⚠️ **Budget Alert:** Spent ${budget.spent} / ${budget.budget} (${budget.percentUsed}% used this month).`
+            );
+          }
+        }
       }
 
       if (analysis.event?.has_event && analysis.event.start_iso && analysis.event.title) {
@@ -323,13 +333,47 @@ async function sendEveningDigest(): Promise<void> {
   try {
     const ownerId = getOwnerUserId();
     const held = await popUndeliveredHeldEmails(ownerId);
-    if (held.length === 0) return;
+    const recentExp = await listExpenses(ownerId, 1);
+    const debits = recentExp.filter((e) => e.tx_type === "debit");
+    if (held.length === 0 && debits.length === 0) return;
 
-    const lines = [`*Evening Email Digest (${held.length} updates):*`];
-    for (const item of held) {
-      lines.push("", `• *${item.subject}* — _${item.sender}_\n  ${item.summary}`);
+    const lines: string[] = [];
+    if (held.length > 0) {
+      lines.push(`*Evening Email Digest (${held.length} updates):*`);
+      for (const item of held) {
+        lines.push("", `• *${item.subject}* — _${item.sender}_\n  ${item.summary}`);
+      }
     }
-    await notifyOwner(lines.join("\n"));
+    if (debits.length > 0) {
+      const totalToday = debits.reduce((s, d) => s + d.amount, 0);
+      const currency = debits[0]?.currency || "INR";
+      if (lines.length > 0) lines.push("");
+      lines.push(`💸 *Today's Spending:* ${currency} ${totalToday.toFixed(2)} (${debits.length} tx)`);
+    }
+    if (lines.length > 0) {
+      await notifyOwner(lines.join("\n"));
+    }
+
+    if (debits.length > 0 && config.telegramBotToken && config.telegramOwnerId) {
+      const byCat = new Map<string, number>();
+      for (const d of debits) {
+        byCat.set(d.category, (byCat.get(d.category) ?? 0) + d.amount);
+      }
+      const categories = Array.from(byCat.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([label, amount]) => ({ label, amount }));
+      const chartBuf = await generateExpenseChartImage({
+        title: "Today's Spending Breakdown",
+        categories,
+        currency: debits[0]?.currency || "INR",
+      });
+      if (chartBuf) {
+        await sendTelegramPhoto(config.telegramOwnerId, chartBuf, "📊 Daily Expense Chart").catch(
+          () => {}
+        );
+      }
+    }
   } catch (err) {
     console.error("[Scheduler] sendEveningDigest error:", err);
     await notifyBackgroundError("Evening Digest", err);

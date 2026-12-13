@@ -75,14 +75,14 @@ import {
 } from "../services/gmail.js";
 import { listPreferences } from "../db/index.js";
 import { getWeatherForCity } from "../services/weather.js";
-import { fetchNewsHeadlines, fetchProductPrice } from "../services/smartFeatures.js";
+import { fetchNewsHeadlines, fetchProductPrice, generateExpenseChartImage } from "../services/smartFeatures.js";
 import {
   generateExpenseDashboardPdf,
   generatePdfBuffer,
   type PdfSection,
 } from "../services/pdf.js";
 import { extractTransactionsBatch, summarizeYouTubeVideo } from "./gemini.js";
-import { sendTelegramDocument } from "../telegram/bot.js";
+import { sendTelegramDocument, sendTelegramPhoto } from "../telegram/bot.js";
 import { sendWhatsAppDocument } from "../whatsapp/client.js";
 import { config, isGoogleConfigured } from "../config.js";
 
@@ -572,6 +572,32 @@ const coreToolDeclarations: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: "set_monthly_budget",
+    description: "Set a monthly spending budget limit to receive automatic 80% and 100% alerts.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        amount: { type: Type.NUMBER, description: "Monthly budget limit (positive number)." },
+      },
+      required: ["amount"],
+    },
+  },
+  {
+    name: "get_budget_status",
+    description: "Check current month's spending against the saved monthly budget limit.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "send_expense_chart",
+    description: "Generate a visual category spending bar chart PNG image and send it to Telegram.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        days: { type: Type.NUMBER, description: "Number of past days to chart (default: 30)." },
+      },
+    },
+  },
 ];
 
 const ownerGoogleToolDeclarations: FunctionDeclaration[] = [
@@ -781,6 +807,40 @@ export function getToolsForUser(userId: string): FunctionDeclaration[] {
   return coreToolDeclarations;
 }
 
+export async function computeMonthlyBudgetStatus(userId: string): Promise<{
+  budget: number;
+  spent: number;
+  remaining: number;
+  percentUsed: number;
+  alertLevel: "none" | "warning_80" | "exceeded_100";
+} | null> {
+  const prefs = await listPreferences(userId);
+  const budgetPref = prefs.find((p) => p.key === "monthly_budget");
+  if (!budgetPref) return null;
+  const budget = Number(budgetPref.instruction);
+  if (!Number.isFinite(budget) || budget <= 0) return null;
+
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const recent = await listExpenses(userId, 32);
+  let spent = 0;
+  for (const e of recent) {
+    if (e.tx_type === "debit" && e.occurred_at.startsWith(currentMonth)) {
+      spent += e.amount;
+    }
+  }
+  spent = Math.round(spent * 100) / 100;
+  const percentUsed = Math.round((spent / budget) * 100);
+  const alertLevel =
+    percentUsed >= 100 ? "exceeded_100" : percentUsed >= 80 ? "warning_80" : "none";
+  return {
+    budget,
+    spent,
+    remaining: Math.round((budget - spent) * 100) / 100,
+    percentUsed,
+    alertLevel,
+  };
+}
+
 export async function executeTool(
   userId: string,
   name: string,
@@ -850,7 +910,9 @@ export async function executeTool(
         category: args.category ? String(args.category) : "general",
         source: "chat",
       });
-      return { success: true, expense };
+      const budgetStatus =
+        expense.tx_type === "debit" ? await computeMonthlyBudgetStatus(userId) : null;
+      return { success: true, expense, budgetStatus };
     }
 
     case "get_expenses": {
@@ -1525,6 +1587,60 @@ export async function executeTool(
         notes: match.notes,
         questionsPracticed: match.questions_asked + 1,
       };
+    }
+
+    case "set_monthly_budget": {
+      const amount = Number(args.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return { error: "Monthly budget must be a positive number." };
+      }
+      await upsertPreference(userId, "monthly_budget", String(amount));
+      const status = await computeMonthlyBudgetStatus(userId);
+      return { success: true, budgetStatus: status };
+    }
+
+    case "get_budget_status": {
+      const status = await computeMonthlyBudgetStatus(userId);
+      if (!status) {
+        return { error: "No monthly budget set yet. Say e.g. 'Set my monthly budget to 20000'." };
+      }
+      return status;
+    }
+
+    case "send_expense_chart": {
+      const days = Math.max(1, Number(args.days) || 30);
+      const items = await listExpenses(userId, days);
+      const debits = items.filter((i) => i.tx_type === "debit");
+      if (debits.length === 0) {
+        return { error: `No debit expenses logged in the last ${days} day(s) to chart.` };
+      }
+      const byCategory = new Map<string, number>();
+      for (const d of debits) {
+        byCategory.set(d.category, (byCategory.get(d.category) ?? 0) + d.amount);
+      }
+      const categories = Array.from(byCategory.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([label, amount]) => ({ label, amount }));
+      const total = debits.reduce((s, d) => s + d.amount, 0);
+      const currency = debits[0]?.currency || "INR";
+      const buf = await generateExpenseChartImage({
+        title: `Spending by Category (Last ${days} Days)`,
+        categories,
+        currency,
+      });
+      if (!buf) {
+        return { error: "Could not render chart image right now." };
+      }
+      if (userId.startsWith("tg:")) {
+        await sendTelegramPhoto(
+          userId.slice(3),
+          buf,
+          `📊 Total spent (Last ${days} days): ${currency} ${total.toFixed(2)}`
+        );
+        return { success: true, sentTo: "telegram", total, currency, categories };
+      }
+      return { success: false, error: "Chart image sending is currently supported on Telegram." };
     }
 
     default:

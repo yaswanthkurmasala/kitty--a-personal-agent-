@@ -169,6 +169,31 @@ export async function sendTelegramVoice(chatId: string, audioBuffer: Buffer): Pr
   }
 }
 
+export async function sendTelegramPhoto(
+  chatId: string,
+  imageBuffer: Buffer,
+  caption?: string
+): Promise<void> {
+  if (!config.telegramBotToken) return;
+  const form = new FormData();
+  form.append("chat_id", chatId);
+  if (caption) form.append("caption", caption);
+  form.append(
+    "photo",
+    new Blob([new Uint8Array(imageBuffer)], { type: "image/png" }),
+    "expense-chart.png"
+  );
+  const res = await fetch(tgApiUrl("sendPhoto"), {
+    method: "POST",
+    body: form,
+    signal: AbortSignal.timeout(25_000),
+  });
+  const json = (await res.json().catch(() => null)) as { ok?: boolean; description?: string } | null;
+  if (!res.ok || (json && !json.ok)) {
+    throw new Error(`Telegram sendPhoto failed: ${json?.description || res.status}`);
+  }
+}
+
 export async function sendTelegramDocument(
   chatId: string,
   fileBuffer: Buffer,
@@ -458,7 +483,32 @@ async function processTelegramUpdate(upd: any, onMessage: IncomingMessageCallbac
 
     const reply = await onMessage(`tg:${chatId}`, text.trim(), media, userName);
     if (reply.trim()) {
-      await sendTelegramMessage(chatId, reply.trim());
+      const isHelpCmd = /^\/(?:help|start)(?:\s|$)/i.test(text.trim()) || text.trim().toLowerCase() === "help";
+      if (isHelpCmd) {
+        await callTelegram("sendMessage", {
+          chat_id: chatId,
+          text: markdownToTelegramHtml(reply.trim()),
+          parse_mode: "HTML",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: "💸 Expenses", callback_data: "Show my expenses summary for last 7 days" },
+                { text: "⏰ Reminders", callback_data: "List my pending reminders" },
+              ],
+              [
+                { text: "📅 Today", callback_data: "What is on my calendar today?" },
+                { text: "📊 Expense Chart", callback_data: "Send my expense chart image" },
+              ],
+              [
+                { text: "📄 Expense PDF", callback_data: "Send my expense dashboard PDF" },
+                { text: "📰 News Digest", callback_data: "Get my news digest" },
+              ],
+            ],
+          },
+        }).catch(() => sendTelegramMessage(chatId, reply.trim()));
+      } else {
+        await sendTelegramMessage(chatId, reply.trim());
+      }
       if (media?.kind === "audio") {
         const voiceBuf = await synthesizeVoiceReply(reply.trim());
         if (voiceBuf) {

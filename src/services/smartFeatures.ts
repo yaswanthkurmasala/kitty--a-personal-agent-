@@ -128,3 +128,69 @@ export async function fetchNewsHeadlines(topic: string, limit = 5): Promise<News
     return [];
   }
 }
+
+export async function generateExpenseChartImage(params: {
+  title: string;
+  categories: Array<{ label: string; amount: number }>;
+  currency?: string;
+}): Promise<Buffer | null> {
+  if (params.categories.length === 0) return null;
+  const labels = params.categories.map((c) => c.label.slice(0, 18));
+  const data = params.categories.map((c) => Math.round(c.amount * 100) / 100);
+  const currency = params.currency || "INR";
+
+  const chartConfig = {
+    type: "bar",
+    data: {
+      labels,
+      datasets: [
+        {
+          label: `Spending (${currency})`,
+          data,
+          backgroundColor: [
+            "#4f46e5",
+            "#0ea5e9",
+            "#10b981",
+            "#f59e0b",
+            "#ef4444",
+            "#8b5cf6",
+          ],
+          borderRadius: 6,
+        },
+      ],
+    },
+    options: {
+      plugins: {
+        title: {
+          display: true,
+          text: params.title,
+          font: { size: 16 },
+        },
+        legend: { display: false },
+      },
+      scales: {
+        y: { beginAtZero: true },
+      },
+    },
+  };
+
+  try {
+    const res = await fetch("https://quickchart.io/chart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        width: 720,
+        height: 420,
+        backgroundColor: "#ffffff",
+        format: "png",
+        chart: chartConfig,
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length > 0 ? buf : null;
+  } catch {
+    return null;
+  }
+}
