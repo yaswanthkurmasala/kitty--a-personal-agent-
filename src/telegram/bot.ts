@@ -286,6 +286,13 @@ let isTelegramStopping = false;
 let pollAbortController: AbortController | null = null;
 let activeOnMessage: IncomingMessageCallback | null = null;
 const seenUpdateIds = new Set<number>();
+const unauthorizedNoticeAt = new Map<string, number>();
+
+function isTelegramUserAuthorized(senderId: string): boolean {
+  if (config.publicMode) return true;
+  if (config.telegramOwnerId && senderId === config.telegramOwnerId) return true;
+  return config.telegramAllowedIds.includes(senderId);
+}
 
 function markUpdateSeen(updateId: unknown): boolean {
   if (typeof updateId !== "number") return false;
@@ -333,7 +340,7 @@ async function processTelegramUpdate(upd: any, onMessage: IncomingMessageCallbac
     const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? "");
     const senderId = String(cb.from?.id ?? "");
     if (!chatId) return;
-    if (!config.publicMode && (!config.telegramOwnerId || senderId !== config.telegramOwnerId)) {
+    if (!isTelegramUserAuthorized(senderId)) {
       return;
     }
 
@@ -363,23 +370,36 @@ async function processTelegramUpdate(upd: any, onMessage: IncomingMessageCallbac
   const userName: string | undefined = msg.from?.first_name;
   if (!chatId) return;
 
-  if (!config.publicMode) {
-    if (!config.telegramOwnerId) {
-      console.log(
-        `[Telegram] Received message from user ID ${senderId}. Set TELEGRAM_OWNER_ID=${senderId} in .env.`
-      );
-      await sendTelegramMessage(
-        chatId,
-        `Your Telegram User ID is: ${senderId}\nAdd TELEGRAM_OWNER_ID=${senderId} to .env and restart to enable private access.`
-      );
-      return;
-    }
-    if (senderId !== config.telegramOwnerId) {
-      return;
-    }
+  if (!config.publicMode && !config.telegramOwnerId) {
+    console.log(
+      `[Telegram] Received message from user ID ${senderId}. Set TELEGRAM_OWNER_ID=${senderId} in .env.`
+    );
+    await sendTelegramMessage(
+      chatId,
+      `Your Telegram User ID is: ${senderId}\nAdd TELEGRAM_OWNER_ID=${senderId} to .env and restart to enable private access.`
+    );
+    return;
   }
 
   let text = String(msg.text ?? msg.caption ?? "");
+  if (/^\/id(?:\s|$)/i.test(text.trim())) {
+    await sendTelegramMessage(chatId, `Your Telegram User ID is: \`${senderId}\``);
+    return;
+  }
+
+  if (!isTelegramUserAuthorized(senderId)) {
+    const now = Date.now();
+    const lastNotified = unauthorizedNoticeAt.get(chatId) ?? 0;
+    if (now - lastNotified > 10 * 60_000) {
+      unauthorizedNoticeAt.set(chatId, now);
+      await sendTelegramMessage(
+        chatId,
+        `🔒 This bot is currently in private mode.\nYour Telegram User ID is: \`${senderId}\`\nAsk the owner to add your ID to \`TELEGRAM_ALLOWED_IDS\` or set \`PUBLIC_MODE=true\` on Render.`
+      ).catch(() => {});
+    }
+    return;
+  }
+
   if (/^\/start(?:\s|$)/i.test(text.trim())) {
     text = "/help";
   }
@@ -542,6 +562,7 @@ export function startTelegramBot(onMessage: IncomingMessageCallback): void {
       { command: "reminders", description: "View pending reminders" },
       { command: "habits", description: "Check daily habits & streaks" },
       { command: "weather", description: "Get local weather forecast" },
+      { command: "id", description: "Show your Telegram User ID" },
       { command: "reset", description: "Clear conversation memory" },
     ],
   }).catch((err) => {

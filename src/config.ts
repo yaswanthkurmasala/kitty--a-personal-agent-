@@ -15,6 +15,10 @@ export const config = {
   webhookPort: Number(process.env.WEBHOOK_PORT) || 3000,
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN ?? "",
   telegramOwnerId: process.env.TELEGRAM_OWNER_ID ?? "",
+  telegramAllowedIds: (process.env.TELEGRAM_ALLOWED_IDS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
   telegramWebhookUrl: process.env.TELEGRAM_WEBHOOK_URL || process.env.RENDER_EXTERNAL_URL || "",
   telegramWebhookSecret: process.env.TELEGRAM_WEBHOOK_SECRET ?? "",
 
