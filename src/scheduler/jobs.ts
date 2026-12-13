@@ -100,6 +100,7 @@ async function checkDueReminders(): Promise<void> {
     }
   } catch (err) {
     console.error("[Scheduler] checkDueReminders error:", err);
+    await notifyBackgroundError("Due Reminders", err);
   }
 }
 
@@ -307,6 +308,7 @@ async function sendMorningBriefing(): Promise<void> {
     await notifyOwner(parts.join("\n"));
   } catch (err) {
     console.error("[Scheduler] sendMorningBriefing error:", err);
+    await notifyBackgroundError("Morning Briefing", err);
   }
 }
 
@@ -324,6 +326,7 @@ async function sendEveningDigest(): Promise<void> {
     await notifyOwner(lines.join("\n"));
   } catch (err) {
     console.error("[Scheduler] sendEveningDigest error:", err);
+    await notifyBackgroundError("Evening Digest", err);
   }
 }
 
@@ -352,6 +355,7 @@ async function checkDailyHabits(): Promise<void> {
     }
   } catch (err) {
     console.error("[Scheduler] checkDailyHabits error:", err);
+    await notifyBackgroundError("Daily Habits", err);
   }
 }
 
@@ -388,6 +392,7 @@ async function checkRecurringBills(): Promise<void> {
     }
   } catch (err) {
     console.error("[Scheduler] checkRecurringBills error:", err);
+    await notifyBackgroundError("Recurring Bills", err);
   }
 }
 
@@ -429,6 +434,7 @@ async function sendWeeklyReport(): Promise<void> {
     await notifyOwner(lines.join("\n"));
   } catch (err) {
     console.error("[Scheduler] sendWeeklyReport error:", err);
+    await notifyBackgroundError("Weekly Report", err);
   }
 }
 

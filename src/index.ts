@@ -5,12 +5,43 @@ dns.setDefaultResultOrder("ipv4first");
 import { config, validateCoreConfig } from "./config.js";
 import { closeDatabase, initDatabase } from "./db/index.js";
 import { startScheduler } from "./scheduler/jobs.js";
-import { handleTelegramWebhookRequest, startTelegramBot, stopTelegramBot } from "./telegram/bot.js";
+import { handleTelegramWebhookRequest, sendTelegramMessage, startTelegramBot, stopTelegramBot } from "./telegram/bot.js";
 import { startWhatsAppClient, stopWhatsAppClient } from "./whatsapp/client.js";
 import { stopCloudWebhookServer } from "./whatsapp/cloudApi.js";
 import { handleIncomingMessage } from "./whatsapp/handler.js";
 
 let healthServer: http.Server | null = null;
+let memoryMonitorTimer: ReturnType<typeof setInterval> | null = null;
+let lastMemoryAlertAt = 0;
+
+function getMemoryStatsMb() {
+  const mem = process.memoryUsage();
+  const toMb = (bytes: number) => Math.round((bytes / (1024 * 1024)) * 10) / 10;
+  return {
+    rss: toMb(mem.rss),
+    heapUsed: toMb(mem.heapUsed),
+    heapTotal: toMb(mem.heapTotal),
+  };
+}
+
+function startMemoryMonitor(): void {
+  const timer = setInterval(() => {
+    const mem = getMemoryStatsMb();
+    if (mem.rss < 430) return;
+    console.warn(`[Monitor] High memory usage: RSS=${mem.rss}MB, Heap=${mem.heapUsed}/${mem.heapTotal}MB`);
+    const now = Date.now();
+    if (now - lastMemoryAlertAt < 2 * 60 * 60 * 1000) return;
+    lastMemoryAlertAt = now;
+    if (config.telegramBotToken && config.telegramOwnerId) {
+      void sendTelegramMessage(
+        config.telegramOwnerId,
+        `⚠️ **High Memory Alert:** RSS ${mem.rss} MB (Heap ${mem.heapUsed}/${mem.heapTotal} MB) on Render.`
+      ).catch(() => {});
+    }
+  }, 10 * 60 * 1000);
+  timer.unref?.();
+  memoryMonitorTimer = timer;
+}
 
 function startHealthServer(): void {
   if (config.whatsappProvider === "cloud") return;
@@ -23,7 +54,14 @@ function startHealthServer(): void {
     }
     if (pathname === "/health" || pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ status: "ok", agent: "Kitty" }));
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          agent: "Kitty",
+          uptimeSeconds: Math.round(process.uptime()),
+          memoryMb: getMemoryStatsMb(),
+        })
+      );
       return;
     }
     res.writeHead(404);
@@ -46,10 +84,15 @@ async function main(): Promise<void> {
   });
   startTelegramBot(handleIncomingMessage);
   startScheduler();
+  startMemoryMonitor();
 }
 
 async function shutdown(signal: string): Promise<void> {
   console.log(`[Process] ${signal} received, shutting down cleanly...`);
+  if (memoryMonitorTimer) {
+    clearInterval(memoryMonitorTimer);
+    memoryMonitorTimer = null;
+  }
   stopTelegramBot();
   stopWhatsAppClient();
   stopCloudWebhookServer();
