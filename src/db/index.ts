@@ -149,6 +149,59 @@ export interface FoodLog {
   logged_at: string;
 }
 
+export interface SplitExpense {
+  id: number;
+  user_id: string;
+  person_name: string;
+  amount: number;
+  currency: string;
+  direction: "owes_me" | "i_owe";
+  description: string;
+  settled: number;
+  created_at: string;
+}
+
+export interface ExpiryItem {
+  id: number;
+  user_id: string;
+  title: string;
+  category: string;
+  expiry_date: string;
+  remind_days_before: number;
+  notified: number;
+  created_at: string;
+}
+
+export interface PriceWatch {
+  id: number;
+  user_id: string;
+  title: string;
+  url: string;
+  target_price: number;
+  last_price: number | null;
+  currency: string;
+  active: number;
+  created_at: string;
+}
+
+export interface NewsSubscription {
+  id: number;
+  user_id: string;
+  topic: string;
+  active: number;
+  created_at: string;
+}
+
+export interface StudyTopic {
+  id: number;
+  user_id: string;
+  topic: string;
+  notes: string;
+  questions_asked: number;
+  last_quizzed_at: string | null;
+  created_at: string;
+}
+
 export async function initDatabase(): Promise<void> {
   if (usePostgres()) {
     if (pgPool) return;
@@ -164,6 +217,58 @@ export async function initDatabase(): Promise<void> {
     });
     try {
       await pool.query("SELECT 1");
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS split_expenses (
+          id SERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'owner',
+          person_name TEXT NOT NULL,
+          amount DOUBLE PRECISION NOT NULL,
+          currency TEXT NOT NULL DEFAULT 'INR',
+          direction TEXT NOT NULL CHECK (direction IN ('owes_me', 'i_owe')),
+          description TEXT NOT NULL DEFAULT '',
+          settled INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        );
+        CREATE TABLE IF NOT EXISTS expiry_items (
+          id SERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'owner',
+          title TEXT NOT NULL,
+          category TEXT NOT NULL DEFAULT 'document',
+          expiry_date TEXT NOT NULL,
+          remind_days_before INTEGER NOT NULL DEFAULT 30,
+          notified INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        );
+        CREATE TABLE IF NOT EXISTS price_watches (
+          id SERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'owner',
+          title TEXT NOT NULL,
+          url TEXT NOT NULL,
+          target_price DOUBLE PRECISION NOT NULL,
+          last_price DOUBLE PRECISION,
+          currency TEXT NOT NULL DEFAULT 'INR',
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        );
+        CREATE TABLE IF NOT EXISTS news_subscriptions (
+          id SERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'owner',
+          topic TEXT NOT NULL,
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+          UNIQUE(user_id, topic)
+        );
+        CREATE TABLE IF NOT EXISTS study_topics (
+          id SERIAL PRIMARY KEY,
+          user_id TEXT NOT NULL DEFAULT 'owner',
+          topic TEXT NOT NULL,
+          notes TEXT NOT NULL,
+          questions_asked INTEGER NOT NULL DEFAULT 0,
+          last_quizzed_at TEXT,
+          created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+          UNIQUE(user_id, topic)
+        );
+      `);
     } catch (err) {
       await pool.end().catch(() => {});
       throw err;
@@ -702,5 +807,237 @@ export async function listFoodLogs(userId: string, days = 7): Promise<FoodLog[]>
      WHERE user_id = ? AND logged_at >= ?
      ORDER BY logged_at DESC, id DESC`,
     [userId, sinceIso]
+  );
+}
+
+// --- Split Expenses ---
+
+export async function addSplitExpense(params: {
+  userId: string;
+  personName: string;
+  amount: number;
+  currency?: string;
+  direction: "owes_me" | "i_owe";
+  description?: string;
+}): Promise<SplitExpense> {
+  const res = await execute(
+    `INSERT INTO split_expenses (user_id, person_name, amount, currency, direction, description, settled, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?) RETURNING id`,
+    [
+      params.userId,
+      params.personName.trim(),
+      params.amount,
+      params.currency || "INR",
+      params.direction,
+      (params.description || "").trim(),
+      new Date().toISOString(),
+    ]
+  );
+  return (await queryOne<SplitExpense>("SELECT * FROM split_expenses WHERE id = ?", [res.lastId]))!;
+}
+
+export async function listSplitExpenses(userId: string, includeSettled = false): Promise<SplitExpense[]> {
+  const sql = includeSettled
+    ? "SELECT * FROM split_expenses WHERE user_id = ? ORDER BY id DESC"
+    : "SELECT * FROM split_expenses WHERE user_id = ? AND settled = 0 ORDER BY id DESC";
+  return queryAll<SplitExpense>(sql, [userId]);
+}
+
+export async function settleSplitExpense(userId: string, personName: string): Promise<number> {
+  const res = await execute(
+    `UPDATE split_expenses SET settled = 1
+     WHERE user_id = ? AND settled = 0 AND LOWER(person_name) LIKE LOWER(?)`,
+    [userId, `%${personName.trim()}%`]
+  );
+  return res.changes;
+}
+
+// --- Document & Warranty Expiry Tracker ---
+
+export async function addExpiryItem(params: {
+  userId: string;
+  title: string;
+  category?: string;
+  expiryDate: string;
+  remindDaysBefore?: number;
+}): Promise<ExpiryItem> {
+  const res = await execute(
+    `INSERT INTO expiry_items (user_id, title, category, expiry_date, remind_days_before, notified, created_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?) RETURNING id`,
+    [
+      params.userId,
+      params.title.trim(),
+      (params.category || "document").trim(),
+      params.expiryDate.trim(),
+      params.remindDaysBefore ?? 30,
+      new Date().toISOString(),
+    ]
+  );
+  return (await queryOne<ExpiryItem>("SELECT * FROM expiry_items WHERE id = ?", [res.lastId]))!;
+}
+
+export async function listExpiryItems(userId: string): Promise<ExpiryItem[]> {
+  return queryAll<ExpiryItem>(
+    "SELECT * FROM expiry_items WHERE user_id = ? ORDER BY expiry_date ASC, id ASC",
+    [userId]
+  );
+}
+
+export async function getAllPendingExpiryItems(): Promise<ExpiryItem[]> {
+  return queryAll<ExpiryItem>("SELECT * FROM expiry_items WHERE notified = 0");
+}
+
+export async function markExpiryItemNotified(id: number): Promise<void> {
+  await execute("UPDATE expiry_items SET notified = 1 WHERE id = ?", [id]);
+}
+
+export async function deleteExpiryItem(userId: string, titleOrId: string): Promise<number> {
+  const numericId = Number(titleOrId);
+  if (Number.isInteger(numericId) && numericId > 0) {
+    const res = await execute("DELETE FROM expiry_items WHERE user_id = ? AND id = ?", [
+      userId,
+      numericId,
+    ]);
+    return res.changes;
+  }
+  const res = await execute(
+    "DELETE FROM expiry_items WHERE user_id = ? AND LOWER(title) LIKE LOWER(?)",
+    [userId, `%${titleOrId.trim()}%`]
+  );
+  return res.changes;
+}
+
+// --- Product Price Drop Watcher ---
+
+export async function addPriceWatch(params: {
+  userId: string;
+  title: string;
+  url: string;
+  targetPrice: number;
+  lastPrice?: number | null;
+  currency?: string;
+}): Promise<PriceWatch> {
+  const res = await execute(
+    `INSERT INTO price_watches (user_id, title, url, target_price, last_price, currency, active, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 1, ?) RETURNING id`,
+    [
+      params.userId,
+      params.title.trim(),
+      params.url.trim(),
+      params.targetPrice,
+      params.lastPrice ?? null,
+      params.currency || "INR",
+      new Date().toISOString(),
+    ]
+  );
+  return (await queryOne<PriceWatch>("SELECT * FROM price_watches WHERE id = ?", [res.lastId]))!;
+}
+
+export async function listPriceWatches(userId: string): Promise<PriceWatch[]> {
+  return queryAll<PriceWatch>(
+    "SELECT * FROM price_watches WHERE user_id = ? AND active = 1 ORDER BY id DESC",
+    [userId]
+  );
+}
+
+export async function getAllActivePriceWatches(): Promise<PriceWatch[]> {
+  return queryAll<PriceWatch>("SELECT * FROM price_watches WHERE active = 1");
+}
+
+export async function updatePriceWatchLastPrice(
+  id: number,
+  lastPrice: number,
+  active = true
+): Promise<void> {
+  await execute("UPDATE price_watches SET last_price = ?, active = ? WHERE id = ?", [
+    lastPrice,
+    active ? 1 : 0,
+    id,
+  ]);
+}
+
+export async function removePriceWatch(userId: string, titleOrId: string): Promise<number> {
+  const numericId = Number(titleOrId);
+  if (Number.isInteger(numericId) && numericId > 0) {
+    const res = await execute("DELETE FROM price_watches WHERE user_id = ? AND id = ?", [
+      userId,
+      numericId,
+    ]);
+    return res.changes;
+  }
+  const res = await execute(
+    "DELETE FROM price_watches WHERE user_id = ? AND LOWER(title) LIKE LOWER(?)",
+    [userId, `%${titleOrId.trim()}%`]
+  );
+  return res.changes;
+}
+
+// --- Custom Daily News & Job Digest ---
+
+export async function subscribeNewsTopic(userId: string, topic: string): Promise<NewsSubscription> {
+  const cleanTopic = topic.trim();
+  const now = new Date().toISOString();
+  await execute(
+    `INSERT INTO news_subscriptions (user_id, topic, active, created_at)
+     VALUES (?, ?, 1, ?)
+     ON CONFLICT(user_id, topic) DO UPDATE SET active = 1`,
+    [userId, cleanTopic, now]
+  );
+  return (await queryOne<NewsSubscription>(
+    "SELECT * FROM news_subscriptions WHERE user_id = ? AND topic = ?",
+    [userId, cleanTopic]
+  ))!;
+}
+
+export async function listNewsTopics(userId: string): Promise<NewsSubscription[]> {
+  return queryAll<NewsSubscription>(
+    "SELECT * FROM news_subscriptions WHERE user_id = ? AND active = 1 ORDER BY id ASC",
+    [userId]
+  );
+}
+
+export async function getAllActiveNewsSubscriptions(): Promise<NewsSubscription[]> {
+  return queryAll<NewsSubscription>("SELECT * FROM news_subscriptions WHERE active = 1");
+}
+
+export async function unsubscribeNewsTopic(userId: string, topic: string): Promise<number> {
+  const res = await execute(
+    "DELETE FROM news_subscriptions WHERE user_id = ? AND LOWER(topic) LIKE LOWER(?)",
+    [userId, `%${topic.trim()}%`]
+  );
+  return res.changes;
+}
+
+// --- Study & Interview Quiz Coach ---
+
+export async function upsertStudyTopic(
+  userId: string,
+  topic: string,
+  notes: string
+): Promise<StudyTopic> {
+  const cleanTopic = topic.trim();
+  const now = new Date().toISOString();
+  await execute(
+    `INSERT INTO study_topics (user_id, topic, notes, questions_asked, created_at)
+     VALUES (?, ?, ?, 0, ?)
+     ON CONFLICT(user_id, topic) DO UPDATE SET notes = excluded.notes`,
+    [userId, cleanTopic, notes.trim(), now]
+  );
+  return (await queryOne<StudyTopic>(
+    "SELECT * FROM study_topics WHERE user_id = ? AND topic = ?",
+    [userId, cleanTopic]
+  ))!;
+}
+
+export async function listStudyTopics(userId: string): Promise<StudyTopic[]> {
+  return queryAll<StudyTopic>("SELECT * FROM study_topics WHERE user_id = ? ORDER BY id DESC", [
+    userId,
+  ]);
+}
+
+export async function markStudyTopicQuizzed(id: number): Promise<void> {
+  await execute(
+    "UPDATE study_topics SET questions_asked = questions_asked + 1, last_quizzed_at = ? WHERE id = ?",
+    [new Date().toISOString(), id]
   );
 }

@@ -38,27 +38,37 @@ export async function handleIncomingMessage(
       ...(owner
         ? [
             "5. **Expenses & PDF:** _Log 250 for lunch_ / _Send expense dashboard PDF_",
-            "6. **Monthly Bills:** _Add monthly current bill on the 20th_",
-            "7. **Meal & Macros:** Send a food photo to log calories, protein, carbs & fat",
-            "8. **Habits:** _Create a daily habit to drink water at 09:00_",
+            "6. **Split Bills:** _Split 1200 dinner with Ravi_ / _Who owes me?_",
+            "7. **Monthly Bills:** _Add monthly current bill on the 20th_",
+            "8. **Meal & Macros:** Send a food photo to log calories, protein, carbs & fat",
+            "9. **Habits:** _Create a daily habit to drink water at 09:00_",
           ]
         : [
             "3. **Expenses & PDF:** _Log 250 for lunch_ / _Send expense dashboard PDF_",
-            "4. **Monthly Bills:** _Add monthly current bill on the 20th_",
-            "5. **Meal & Macros:** Send a food photo to log calories, protein, carbs & fat",
-            "6. **Habits:** _Create a daily habit to drink water at 09:00_",
+            "4. **Split Bills:** _Split 1200 dinner with Ravi_ / _Who owes me?_",
+            "5. **Monthly Bills:** _Add monthly current bill on the 20th_",
+            "6. **Meal & Macros:** Send a food photo to log calories, protein, carbs & fat",
+            "7. **Habits:** _Create a daily habit to drink water at 09:00_",
           ]),
       "",
       "🧰 **Smart Tools**",
       ...(owner
         ? [
-            "9. **Weather & GPS:** Send your Location pin or ask _What's the weather today?_",
-            "10. **Link Summarizer:** Send any YouTube or article link",
-            "11. **PC Helper:** _Check PC battery_ / _List Downloads files_",
+            "10. **Expiry Tracker:** _Car insurance expires 2027-03-15_ (or send photo)",
+            "11. **Price Drop Watcher:** _Alert me if <URL> drops below 1500_",
+            "12. **News & Job Digest:** _Subscribe to AI jobs news_ / _Send news digest_",
+            "13. **Study & Quiz Coach:** _Quiz me on System Design_",
+            "14. **Weather & GPS:** Send your Location pin or ask _What's the weather today?_",
+            "15. **Link Summarizer:** Send any YouTube or article link",
+            "16. **PC Helper:** _Check PC battery_ / _List Downloads files_",
           ]
         : [
-            "7. **Weather & GPS:** Send your Location pin or ask _What's the weather today?_",
-            "8. **Link Summarizer:** Send any YouTube or article link",
+            "8. **Expiry Tracker:** _Car insurance expires 2027-03-15_ (or send photo)",
+            "9. **Price Drop Watcher:** _Alert me if <URL> drops below 1500_",
+            "10. **News & Job Digest:** _Subscribe to AI jobs news_ / _Send news digest_",
+            "11. **Study & Quiz Coach:** _Quiz me on System Design_",
+            "12. **Weather & GPS:** Send your Location pin or ask _What's the weather today?_",
+            "13. **Link Summarizer:** Send any YouTube or article link",
           ]),
       "",
       `📊 **Status:** ${reminders.length} active reminder(s) • ${prefs.length} preference(s)`,

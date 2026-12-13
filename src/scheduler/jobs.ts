@@ -4,6 +4,9 @@ import {
   addMessage,
   countCompletedRemindersLast7Days,
   createReminder,
+  getAllActiveNewsSubscriptions,
+  getAllActivePriceWatches,
+  getAllPendingExpiryItems,
   getAllRecurringBills,
   getDueReminders,
   getHabitsDueAtTime,
@@ -15,14 +18,17 @@ import {
   markBillNotified,
   markCalendarEventNotified,
   markEmailProcessed,
+  markExpiryItemNotified,
   markReminderSent,
   popUndeliveredHeldEmails,
   queueHeldEmail,
   recordExpense,
+  updatePriceWatchLastPrice,
 } from "../db/index.js";
 import { analyzeIncomingEmail } from "../agent/gemini.js";
 import { createCalendarEvent, listUpcomingCalendarEvents } from "../services/calendar.js";
 import { fetchUnreadEmails } from "../services/gmail.js";
+import { fetchNewsHeadlines, fetchProductPrice } from "../services/smartFeatures.js";
 import { getWeatherForCity } from "../services/weather.js";
 import {
   sendTelegramHabitCard,
@@ -438,6 +444,108 @@ async function sendWeeklyReport(): Promise<void> {
   }
 }
 
+async function sendToUserChannel(userId: string, text: string): Promise<void> {
+  if (userId.startsWith("tg:")) {
+    await sendTelegramMessage(userId.slice(3), text);
+  } else {
+    await sendWhatsAppMessage(text, userId);
+  }
+  await addMessage(userId, "model", text).catch(() => {});
+}
+
+async function checkExpiryAlerts(): Promise<void> {
+  try {
+    const todayMs = new Date(new Date().toISOString().slice(0, 10)).getTime();
+    for (const item of await getAllPendingExpiryItems()) {
+      const expMs = new Date(item.expiry_date).getTime();
+      if (Number.isNaN(expMs)) continue;
+      const daysLeft = Math.ceil((expMs - todayMs) / 86400_000);
+      if (daysLeft <= item.remind_days_before) {
+        try {
+          const when =
+            daysLeft < 0
+              ? `expired ${Math.abs(daysLeft)} day(s) ago (${item.expiry_date})`
+              : daysLeft === 0
+                ? `expires today (${item.expiry_date})`
+                : `expires in ${daysLeft} day(s) (${item.expiry_date})`;
+          await sendToUserChannel(
+            item.user_id,
+            `📄 **Expiry Alert (${item.category}):** *${item.title}* ${when}.`
+          );
+          await markExpiryItemNotified(item.id);
+        } catch (itemErr) {
+          console.error(`[Scheduler] Failed expiry alert (${item.title}):`, itemErr);
+        }
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler] checkExpiryAlerts error:", err);
+    await notifyBackgroundError("Expiry Alerts", err);
+  }
+}
+
+async function checkPriceWatches(): Promise<void> {
+  try {
+    for (const watch of await getAllActivePriceWatches()) {
+      try {
+        const res = await fetchProductPrice(watch.url);
+        if (!res) continue;
+        if (res.price <= watch.target_price) {
+          await sendToUserChannel(
+            watch.user_id,
+            `🏷️ **Price Drop Alert!**\n*${watch.title}* is now **${watch.currency} ${res.price}** (your target: ${watch.currency} ${watch.target_price}).\n${watch.url}`
+          );
+          await updatePriceWatchLastPrice(watch.id, res.price, false);
+        } else {
+          await updatePriceWatchLastPrice(watch.id, res.price, true);
+        }
+      } catch (watchErr) {
+        console.error(`[Scheduler] Failed price check (${watch.title}):`, watchErr);
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler] checkPriceWatches error:", err);
+    await notifyBackgroundError("Price Watcher", err);
+  }
+}
+
+async function sendDailyNewsDigests(): Promise<void> {
+  try {
+    const subs = await getAllActiveNewsSubscriptions();
+    const byUser = new Map<string, string[]>();
+    for (const s of subs) {
+      const list = byUser.get(s.user_id) ?? [];
+      list.push(s.topic);
+      byUser.set(s.user_id, list);
+    }
+
+    for (const [userId, topics] of byUser) {
+      try {
+        const sections: string[] = ["📰 **Daily News & Job Digest**", ""];
+        let count = 0;
+        for (const topic of topics.slice(0, 4)) {
+          const items = await fetchNewsHeadlines(topic, 3);
+          if (items.length === 0) continue;
+          sections.push(`**${topic}:**`);
+          items.forEach((it, idx) => {
+            sections.push(`${idx + 1}. ${it.title}`);
+          });
+          sections.push("");
+          count += items.length;
+        }
+        if (count > 0) {
+          await sendToUserChannel(userId, sections.join("\n").trim());
+        }
+      } catch (userErr) {
+        console.error(`[Scheduler] Failed news digest (${userId}):`, userErr);
+      }
+    }
+  } catch (err) {
+    console.error("[Scheduler] sendDailyNewsDigests error:", err);
+    await notifyBackgroundError("News Digest", err);
+  }
+}
+
 export function startScheduler(): void {
   cron.schedule("* * * * *", () => {
     void checkDueReminders();
@@ -452,6 +560,29 @@ export function startScheduler(): void {
     },
     { timezone: config.timezone }
   );
+
+  // Daily check at 09:15 for document & warranty expiries
+  cron.schedule(
+    "15 9 * * *",
+    () => {
+      void checkExpiryAlerts();
+    },
+    { timezone: config.timezone }
+  );
+
+  // Daily News & Job Digest at 08:30
+  cron.schedule(
+    "30 8 * * *",
+    () => {
+      void sendDailyNewsDigests();
+    },
+    { timezone: config.timezone }
+  );
+
+  // Product price drop check every 6 hours
+  cron.schedule("0 */6 * * *", () => {
+    void checkPriceWatches();
+  });
 
   // Weekly Sunday Report at 20:30
   cron.schedule(

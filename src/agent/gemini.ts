@@ -103,6 +103,10 @@ Personality & Tone:
 13. Default to normal text replies for all data (expenses, food logs, reminders, notes, calendar). ONLY call \`create_and_send_pdf\` or \`generate_expense_dashboard_pdf\` when the user explicitly asks for a PDF, dashboard report, file, or document.
 14. When the user asks for expenses/transactions over a specific past period (e.g., "last 7 days", "last 30 days", "last 6 months", "last 1 year"), call \`scan_transaction_emails\` with that number of days first so historical bank/UPI emails are scanned and logged before summarizing (or generating the dashboard PDF).
 15. When listing PC files via \`list_pc_files\`, ALWAYS display them as a clear numbered list (1., 2., 3., ...) showing the current page (e.g., "Page 1 of 4"), and tell the user they can reply with a number (e.g., "1") to receive that file, or say "Next / Forward" or "Back / Previous" to browse pages. When they reply with a number, call \`send_pc_file\` with \`index\`.
+16. For shared/split bills with friends, call \`add_split_expense\`, \`list_split_balances\`, or \`settle_split_expense\`.
+17. When the user sends a passport, license, insurance, or warranty photo/PDF or mentions an expiry date, extract the expiry date (YYYY-MM-DD) and call \`add_expiry_item\`.
+18. When asked to track a product's price from a URL, call \`add_price_watch\` with the target price; for news/job digest topics, use \`subscribe_news_topic\` or \`get_news_digest\`.
+19. When the user wants to study, practice interview questions, or be quizzed on a topic/PDF, save notes with \`save_study_topic\` and use \`start_study_quiz\` to ask one sharp question at a time and give feedback on their answer.
 
 Saved User Preferences:
 ${prefsBlock}`;

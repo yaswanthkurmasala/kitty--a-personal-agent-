@@ -134,3 +134,58 @@ CREATE TABLE IF NOT EXISTS food_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_food_user_date ON food_logs (user_id, logged_at);
+
+CREATE TABLE IF NOT EXISTS split_expenses (
+  id SERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  person_name TEXT NOT NULL,
+  amount DOUBLE PRECISION NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  direction TEXT NOT NULL CHECK (direction IN ('owes_me', 'i_owe')),
+  description TEXT NOT NULL DEFAULT '',
+  settled INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+);
+
+CREATE TABLE IF NOT EXISTS expiry_items (
+  id SERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'document',
+  expiry_date TEXT NOT NULL,
+  remind_days_before INTEGER NOT NULL DEFAULT 30,
+  notified INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+);
+
+CREATE TABLE IF NOT EXISTS price_watches (
+  id SERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  target_price DOUBLE PRECISION NOT NULL,
+  last_price DOUBLE PRECISION,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+);
+
+CREATE TABLE IF NOT EXISTS news_subscriptions (
+  id SERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  topic TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+  UNIQUE(user_id, topic)
+);
+
+CREATE TABLE IF NOT EXISTS study_topics (
+  id SERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  topic TEXT NOT NULL,
+  notes TEXT NOT NULL,
+  questions_asked INTEGER NOT NULL DEFAULT 0,
+  last_quizzed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+  UNIQUE(user_id, topic)
+);

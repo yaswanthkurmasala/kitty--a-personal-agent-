@@ -28,21 +28,36 @@ function detectMimeType(fileName: string): string {
   return map[ext] || "application/octet-stream";
 }
 import {
+  addExpiryItem,
+  addPriceWatch,
+  addSplitExpense,
   cancelReminder,
   completeHabit,
   completeReminder,
   createRecurringBill,
   createReminder,
+  deleteExpiryItem,
   deletePreference,
   deleteRecurringBill,
   deleteVaultNote,
   getLastSentReminder,
   listExpenses,
+  listExpiryItems,
   listFoodLogs,
   listHabits,
+  listNewsTopics,
   listPendingReminders,
+  listPriceWatches,
   listRecurringBills,
+  listSplitExpenses,
+  listStudyTopics,
   logFood,
+  markStudyTopicQuizzed,
+  removePriceWatch,
+  settleSplitExpense,
+  subscribeNewsTopic,
+  unsubscribeNewsTopic,
+  upsertStudyTopic,
   recordExpense,
   saveVaultNote,
   searchVaultNotes,
@@ -60,6 +75,7 @@ import {
 } from "../services/gmail.js";
 import { listPreferences } from "../db/index.js";
 import { getWeatherForCity } from "../services/weather.js";
+import { fetchNewsHeadlines, fetchProductPrice } from "../services/smartFeatures.js";
 import {
   generateExpenseDashboardPdf,
   generatePdfBuffer,
@@ -393,6 +409,167 @@ const coreToolDeclarations: FunctionDeclaration[] = [
         },
       },
       required: ["title", "sections"],
+    },
+  },
+  {
+    name: "add_split_expense",
+    description:
+      "Record a shared/split expense with a friend (either they owe the user or the user owes them).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        person_name: { type: Type.STRING, description: "Friend's name (e.g., Ravi)." },
+        amount: { type: Type.NUMBER, description: "Share amount owed (positive number)." },
+        direction: {
+          type: Type.STRING,
+          description: "'owes_me' if the friend owes the user, or 'i_owe' if the user owes the friend.",
+        },
+        description: { type: Type.STRING, description: "Reason (e.g., Dinner split, Movie tickets)." },
+        currency: { type: Type.STRING, description: "Currency code (default: INR)." },
+      },
+      required: ["person_name", "amount", "direction"],
+    },
+  },
+  {
+    name: "list_split_balances",
+    description: "List all unsettled split expenses and net balances per person.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "settle_split_expense",
+    description: "Mark all unsettled split expenses with a friend as settled/paid.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        person_name: { type: Type.STRING, description: "Friend's name to settle up with." },
+      },
+      required: ["person_name"],
+    },
+  },
+  {
+    name: "add_expiry_item",
+    description:
+      "Save a document, insurance, passport, license, or product warranty expiry date to receive advance alerts.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Document or item name (e.g., Car Insurance, MacBook Warranty)." },
+        expiry_date: { type: Type.STRING, description: "Expiry date in YYYY-MM-DD format." },
+        category: { type: Type.STRING, description: "Category: document, warranty, insurance, or subscription." },
+        remind_days_before: { type: Type.NUMBER, description: "Days before expiry to alert (default: 30)." },
+      },
+      required: ["title", "expiry_date"],
+    },
+  },
+  {
+    name: "list_expiry_items",
+    description: "List all tracked document, warranty, and insurance expiry dates.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "delete_expiry_item",
+    description: "Delete a tracked expiry item by ID or title.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_or_id: { type: Type.STRING, description: "Item ID or title." },
+      },
+      required: ["title_or_id"],
+    },
+  },
+  {
+    name: "add_price_watch",
+    description:
+      "Track a product URL and alert the user when its price drops to or below the target price.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Product name." },
+        url: { type: Type.STRING, description: "Product page URL (http/https)." },
+        target_price: { type: Type.NUMBER, description: "Target price to trigger alert." },
+        currency: { type: Type.STRING, description: "Currency code (default: INR)." },
+      },
+      required: ["title", "url", "target_price"],
+    },
+  },
+  {
+    name: "list_price_watches",
+    description: "List all active product price watches and their latest checked price.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "remove_price_watch",
+    description: "Stop tracking a product price watch by ID or title.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title_or_id: { type: Type.STRING, description: "Watch ID or product title." },
+      },
+      required: ["title_or_id"],
+    },
+  },
+  {
+    name: "subscribe_news_topic",
+    description: "Subscribe to a topic for daily morning news/job digest updates (e.g., AI jobs, tech news, cricket).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: "Topic keyword or phrase." },
+      },
+      required: ["topic"],
+    },
+  },
+  {
+    name: "list_news_topics",
+    description: "List subscribed daily news/job digest topics.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "unsubscribe_news_topic",
+    description: "Unsubscribe from a news/job digest topic.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: "Topic to remove." },
+      },
+      required: ["topic"],
+    },
+  },
+  {
+    name: "get_news_digest",
+    description: "Fetch top 5 latest news or job headlines for a topic (or all subscribed topics).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: "Optional specific topic; if omitted, uses subscribed topics." },
+      },
+    },
+  },
+  {
+    name: "save_study_topic",
+    description: "Save a study topic, interview subject, or PDF notes for quiz practice.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: "Topic name (e.g., System Design, React Hooks)." },
+        notes: { type: Type.STRING, description: "Key points, syllabus, or summary notes to quiz from." },
+      },
+      required: ["topic", "notes"],
+    },
+  },
+  {
+    name: "list_study_topics",
+    description: "List saved study/interview topics and how many quiz questions have been practiced.",
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: "start_study_quiz",
+    description: "Load a saved study topic's notes and increment practice count so you can ask a quiz/interview question.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: "Topic name to practice (or omit to pick the latest)." },
+      },
     },
   },
 ];
@@ -1186,6 +1363,168 @@ export async function executeTool(
       }
       await archiveEmail(String(args.gmail_id));
       return { success: true };
+    }
+
+    case "add_split_expense": {
+      const personName = String(args.person_name ?? "").trim();
+      const amount = Number(args.amount);
+      const direction = String(args.direction) === "i_owe" ? "i_owe" : "owes_me";
+      if (!personName || !Number.isFinite(amount) || amount <= 0) {
+        return { error: "Please provide a valid friend name and positive amount." };
+      }
+      const entry = await addSplitExpense({
+        userId,
+        personName,
+        amount,
+        direction,
+        description: args.description ? String(args.description) : undefined,
+        currency: args.currency ? String(args.currency) : "INR",
+      });
+      return { success: true, entry };
+    }
+
+    case "list_split_balances": {
+      const entries = await listSplitExpenses(userId, false);
+      const netByPerson: Record<string, { owes_me: number; i_owe: number; net: number; currency: string }> = {};
+      for (const e of entries) {
+        const key = e.person_name;
+        if (!netByPerson[key]) {
+          netByPerson[key] = { owes_me: 0, i_owe: 0, net: 0, currency: e.currency };
+        }
+        if (e.direction === "owes_me") {
+          netByPerson[key].owes_me += e.amount;
+          netByPerson[key].net += e.amount;
+        } else {
+          netByPerson[key].i_owe += e.amount;
+          netByPerson[key].net -= e.amount;
+        }
+      }
+      return { balances: netByPerson, entries };
+    }
+
+    case "settle_split_expense": {
+      const person = String(args.person_name ?? "").trim();
+      if (!person) return { error: "Please specify the person's name to settle." };
+      const settledCount = await settleSplitExpense(userId, person);
+      return { success: settledCount > 0, settledCount, person };
+    }
+
+    case "add_expiry_item": {
+      const title = String(args.title ?? "").trim();
+      const expiryDate = String(args.expiry_date ?? "").trim();
+      if (!title || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) {
+        return { error: "Please provide a title and expiry_date in YYYY-MM-DD format." };
+      }
+      const item = await addExpiryItem({
+        userId,
+        title,
+        expiryDate,
+        category: args.category ? String(args.category) : "document",
+        remindDaysBefore:
+          args.remind_days_before !== undefined ? Number(args.remind_days_before) : 30,
+      });
+      return { success: true, item };
+    }
+
+    case "list_expiry_items":
+      return { items: await listExpiryItems(userId) };
+
+    case "delete_expiry_item": {
+      const deleted = await deleteExpiryItem(userId, String(args.title_or_id ?? ""));
+      return { success: deleted > 0, deleted };
+    }
+
+    case "add_price_watch": {
+      const title = String(args.title ?? "").trim();
+      const url = String(args.url ?? "").trim();
+      const targetPrice = Number(args.target_price);
+      if (!title || !/^https?:\/\//i.test(url) || !Number.isFinite(targetPrice) || targetPrice <= 0) {
+        return { error: "Provide product title, valid http(s) URL, and positive target_price." };
+      }
+      const checked = await fetchProductPrice(url);
+      const watch = await addPriceWatch({
+        userId,
+        title,
+        url,
+        targetPrice,
+        lastPrice: checked?.price ?? null,
+        currency: args.currency ? String(args.currency) : checked?.currency || "INR",
+      });
+      return {
+        success: true,
+        watch,
+        currentPrice: checked?.price ?? null,
+        alreadyBelowTarget: checked ? checked.price <= targetPrice : false,
+      };
+    }
+
+    case "list_price_watches":
+      return { watches: await listPriceWatches(userId) };
+
+    case "remove_price_watch": {
+      const removed = await removePriceWatch(userId, String(args.title_or_id ?? ""));
+      return { success: removed > 0, removed };
+    }
+
+    case "subscribe_news_topic": {
+      const topic = String(args.topic ?? "").trim();
+      if (!topic) return { error: "Please provide a topic name." };
+      const subscription = await subscribeNewsTopic(userId, topic);
+      return { success: true, subscription };
+    }
+
+    case "list_news_topics":
+      return { topics: await listNewsTopics(userId) };
+
+    case "unsubscribe_news_topic": {
+      const removed = await unsubscribeNewsTopic(userId, String(args.topic ?? ""));
+      return { success: removed > 0, removed };
+    }
+
+    case "get_news_digest": {
+      const requested = args.topic ? String(args.topic).trim() : "";
+      const topics = requested
+        ? [requested]
+        : (await listNewsTopics(userId)).map((t) => t.topic);
+      if (topics.length === 0) {
+        return { error: "No topics subscribed yet. Specify a topic or subscribe first." };
+      }
+      const digest = await Promise.all(
+        topics.slice(0, 4).map(async (topic) => ({
+          topic,
+          headlines: await fetchNewsHeadlines(topic, 5),
+        }))
+      );
+      return { digest };
+    }
+
+    case "save_study_topic": {
+      const topic = String(args.topic ?? "").trim();
+      const notes = String(args.notes ?? "").trim();
+      if (!topic || !notes) return { error: "Both topic and notes are required." };
+      const saved = await upsertStudyTopic(userId, topic, notes);
+      return { success: true, topic: saved };
+    }
+
+    case "list_study_topics":
+      return { topics: await listStudyTopics(userId) };
+
+    case "start_study_quiz": {
+      const topics = await listStudyTopics(userId);
+      if (topics.length === 0) {
+        return { error: "No study topics saved yet. Share a topic or PDF notes first!" };
+      }
+      const query = args.topic ? String(args.topic).trim().toLowerCase() : "";
+      const match = query
+        ? topics.find((t) => t.topic.toLowerCase().includes(query))
+        : topics[0];
+      if (!match) return { error: `Study topic "${args.topic}" not found.` };
+      await markStudyTopicQuizzed(match.id);
+      return {
+        topic: match.topic,
+        notes: match.notes,
+        questionsPracticed: match.questions_asked + 1,
+      };
     }
 
     default:

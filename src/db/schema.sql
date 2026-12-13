@@ -131,3 +131,58 @@ CREATE TABLE IF NOT EXISTS food_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_food_user_date ON food_logs (user_id, logged_at);
+
+CREATE TABLE IF NOT EXISTS split_expenses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  person_name TEXT NOT NULL,
+  amount REAL NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  direction TEXT NOT NULL CHECK (direction IN ('owes_me', 'i_owe')),
+  description TEXT NOT NULL DEFAULT '',
+  settled INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS expiry_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'document',
+  expiry_date TEXT NOT NULL,
+  remind_days_before INTEGER NOT NULL DEFAULT 30,
+  notified INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS price_watches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  title TEXT NOT NULL,
+  url TEXT NOT NULL,
+  target_price REAL NOT NULL,
+  last_price REAL,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS news_subscriptions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  topic TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id, topic)
+);
+
+CREATE TABLE IF NOT EXISTS study_topics (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'owner',
+  topic TEXT NOT NULL,
+  notes TEXT NOT NULL,
+  questions_asked INTEGER NOT NULL DEFAULT 0,
+  last_quizzed_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id, topic)
+);
