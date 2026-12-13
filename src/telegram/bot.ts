@@ -125,9 +125,12 @@ function markdownToTelegramHtml(text: string): string {
     hold(`<a href="${url}">${label}</a>`)
   );
   out = out
+    .replace(/\n{3,}/g, "\n\n")
     .replace(/^#{1,3}\s+(.+)$/gm, "<b>$1</b>")
+    .replace(/^[ \t]*[-*]\s+/gm, "• ")
     .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
-    .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s.,!?;:)]|$)/g, "$1<b>$2</b>");
+    .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s.,!?;:)]|$)/g, "$1<b>$2</b>")
+    .replace(/(^|[\s(])_([^_\n]+?)_(?=[\s.,!?;:)]|$)/g, "$1<i>$2</i>");
 
   return out.replace(/\u0000TGPH(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)] ?? "");
 }

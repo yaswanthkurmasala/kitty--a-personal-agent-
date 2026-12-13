@@ -21,30 +21,34 @@ export async function handleIncomingMessage(
     const prefs = await listPreferences(userId);
     const owner = isOwnerUser(userId);
     const lines = [
-      "**Kitty — Your Personal AI Assistant**",
-      "Just chat naturally (text, voice notes, photos, or PDFs) in Telugu, Tenglish, or English!",
+      "🤖 **Kitty — Your Personal AI Assistant**",
+      "_Chat naturally via text, voice notes, photos, or PDFs in Telugu, Tenglish, or English._",
       "",
-      "**What I Can Do:**",
+      "📌 **Daily Productivity**",
       "• **Reminders:** _Remind me to call Alex tomorrow at 4 PM_",
       ...(owner
         ? [
-            "• **Gmail & Search:** _Check my unread emails_ / _Which jobs did I apply to?_",
-            "• **Google Calendar:** _What's on my calendar today?_ / _Book meeting Friday 3 PM_",
+            "• **Gmail:** _Check my unread emails_ / _Which jobs did I apply to?_",
+            "• **Calendar:** _What's on my calendar today?_ / _Book meeting Friday 3 PM_",
           ]
         : []),
-      "• **Expenses & Dashboard PDF:** _Log 250 for lunch_ / _Send expense dashboard PDF_",
-      "• **Meal & Macro Tracker:** Send a food photo to log calories, protein, carbs & fat",
-      "• **Personal Vault:** _Save my WiFi password as 12345_ / _What's my WiFi password?_",
-      "• **Habits & Streaks:** _Create a daily habit to drink water at 09:00_",
-      "• **Monthly Bills & EMIs:** _Add monthly current bill on the 20th_",
-      "• **Weather & GPS Pin:** Send your Location pin or ask _What's the weather today?_",
-      "• **YouTube & Link Summarizer:** Send any YouTube or article link to summarize",
+      "• **Personal Vault:** _Save my WiFi password as 12345_",
+      "",
+      "💰 **Finance & Health**",
+      "• **Expenses & PDF:** _Log 250 for lunch_ / _Send expense dashboard PDF_",
+      "• **Monthly Bills:** _Add monthly current bill on the 20th_",
+      "• **Meal & Macros:** Send a food photo to log calories, protein, carbs & fat",
+      "• **Habits:** _Create a daily habit to drink water at 09:00_",
+      "",
+      "🧰 **Smart Tools**",
+      "• **Weather & GPS:** Send your Location pin or ask _What's the weather today?_",
+      "• **Link Summarizer:** Send any YouTube or article link",
       ...(owner
-        ? ["• **PC Helper:** _Check PC battery_ / _List Downloads files_ (reply 1, 2, Next, Back)"]
+        ? ["• **PC Helper:** _Check PC battery_ / _List Downloads files_"]
         : []),
       "",
-      `Active reminders: ${reminders.length} | Saved preferences: ${prefs.length}`,
-      "Shortcuts: `/help` (this list), `/id` (your Telegram ID), `/reset` (clear chat history)",
+      `📊 **Status:** ${reminders.length} active reminder(s) • ${prefs.length} preference(s)`,
+      "⚡ **Commands:** `/help` • `/id` • `/reset`",
     ];
     return lines.join("\n");
   }
