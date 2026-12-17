@@ -17,17 +17,42 @@ export function createOAuthClient() {
   );
 }
 
+let googleAuthPausedUntil = 0;
+let lastTokenSnapshot = "";
+
+export function isGoogleInvalidGrantError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /invalid_grant|unauthorized_client|token has been expired or revoked/i.test(msg);
+}
+
+export function isGoogleAuthPaused(): boolean {
+  return Date.now() < googleAuthPausedUntil;
+}
+
+export function markGoogleAuthPaused(hours = 12): void {
+  const until = Date.now() + hours * 60 * 60 * 1000;
+  if (until > googleAuthPausedUntil) {
+    googleAuthPausedUntil = until;
+    console.warn(
+      `[GoogleAuth] Paused background Google sync for ${hours}h due to expired/revoked OAuth token (invalid_grant).`
+    );
+  }
+}
+
 export function getAuthorizedGoogleClient() {
   if (!isGoogleConfigured()) {
     return null;
   }
 
+  let rawTokens = "";
   let tokens: Record<string, unknown> | null = null;
   try {
     if (process.env.GOOGLE_TOKENS_JSON) {
-      tokens = JSON.parse(process.env.GOOGLE_TOKENS_JSON);
+      rawTokens = process.env.GOOGLE_TOKENS_JSON;
+      tokens = JSON.parse(rawTokens);
     } else if (fs.existsSync(config.googleTokensPath)) {
-      tokens = JSON.parse(fs.readFileSync(config.googleTokensPath, "utf8"));
+      rawTokens = fs.readFileSync(config.googleTokensPath, "utf8");
+      tokens = JSON.parse(rawTokens);
     }
   } catch (err) {
     console.warn("[GoogleAuth] Failed to parse Google OAuth tokens:", err);
@@ -36,6 +61,12 @@ export function getAuthorizedGoogleClient() {
 
   if (!tokens) {
     return null;
+  }
+
+  // Auto-resume if tokens were refreshed/updated on disk
+  if (rawTokens && rawTokens !== lastTokenSnapshot) {
+    lastTokenSnapshot = rawTokens;
+    googleAuthPausedUntil = 0;
   }
 
   const client = createOAuthClient();

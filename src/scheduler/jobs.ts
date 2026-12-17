@@ -29,6 +29,7 @@ import { analyzeIncomingEmail } from "../agent/gemini.js";
 import { computeMonthlyBudgetStatus } from "../agent/tools.js";
 import { createCalendarEvent, listUpcomingCalendarEvents } from "../services/calendar.js";
 import { fetchUnreadEmails } from "../services/gmail.js";
+import { isGoogleAuthPaused, isGoogleInvalidGrantError, markGoogleAuthPaused } from "../services/googleAuth.js";
 import { fetchNewsHeadlines, fetchProductPrice, generateExpenseChartImage } from "../services/smartFeatures.js";
 import { getWeatherForCity } from "../services/weather.js";
 import {
@@ -140,7 +141,7 @@ function isWithinQuietHours(): boolean {
 }
 
 async function isCurrentlyInMeeting(): Promise<boolean> {
-  if (!isGoogleConfigured()) return false;
+  if (!isGoogleConfigured() || isGoogleAuthPaused()) return false;
   try {
     const now = new Date();
     const in1Min = new Date(now.getTime() + 60 * 1000);
@@ -152,7 +153,7 @@ async function isCurrentlyInMeeting(): Promise<boolean> {
 }
 
 async function checkNewEmails(): Promise<void> {
-  if (!isGoogleConfigured() || !hasOwnerConfigured()) return;
+  if (!isGoogleConfigured() || !hasOwnerConfigured() || isGoogleAuthPaused()) return;
 
   try {
     const ownerId = getOwnerUserId();
@@ -242,13 +243,14 @@ async function checkNewEmails(): Promise<void> {
       }
     }
   } catch (err) {
+    if (isGoogleInvalidGrantError(err)) markGoogleAuthPaused();
     console.error("[Gmail] Watcher error:", err);
     await notifyBackgroundError("Gmail Watcher", err);
   }
 }
 
 async function checkUpcomingCalendarEvents(): Promise<void> {
-  if (!isGoogleConfigured() || !hasOwnerConfigured()) return;
+  if (!isGoogleConfigured() || !hasOwnerConfigured() || isGoogleAuthPaused()) return;
 
   try {
     const ownerId = getOwnerUserId();
@@ -273,6 +275,7 @@ async function checkUpcomingCalendarEvents(): Promise<void> {
       await notifyOwner(`*Calendar Reminder:* "${ev.summary}" starts at ${timeStr}.${loc}`);
     }
   } catch (err) {
+    if (isGoogleInvalidGrantError(err)) markGoogleAuthPaused();
     console.error("[Calendar] Sync error:", err);
     await notifyBackgroundError("Calendar Sync", err);
   }

@@ -85,6 +85,7 @@ import { extractTransactionsBatch, summarizeYouTubeVideo } from "./gemini.js";
 import { sendTelegramDocument, sendTelegramPhoto } from "../telegram/bot.js";
 import { sendWhatsAppDocument } from "../whatsapp/client.js";
 import { config, isGoogleConfigured } from "../config.js";
+import { isGoogleInvalidGrantError, markGoogleAuthPaused } from "../services/googleAuth.js";
 
 const coreToolDeclarations: FunctionDeclaration[] = [
   {
@@ -846,6 +847,7 @@ export async function executeTool(
   name: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
+  try {
   switch (name) {
     case "set_reminder": {
       const title = String(args.title ?? "").trim();
@@ -1645,5 +1647,15 @@ export async function executeTool(
 
     default:
       return { error: `Unknown tool: ${name}` };
+  }
+  } catch (err) {
+    if (isGoogleInvalidGrantError(err)) {
+      markGoogleAuthPaused();
+      return {
+        error:
+          "Google OAuth token expired (invalid_grant). Run `npm run auth:google`, update `GOOGLE_TOKENS_JSON` on Render, and set Google Cloud OAuth Consent Screen to In Production.",
+      };
+    }
+    throw err;
   }
 }
