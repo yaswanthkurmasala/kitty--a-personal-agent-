@@ -42,18 +42,22 @@ import { sendReminderCard, sendWhatsAppMessage } from "../whatsapp/client.js";
 const lastErrorAlertAt = new Map<string, number>();
 
 async function notifyBackgroundError(jobName: string, err: unknown): Promise<void> {
-  const now = Date.now();
-  const prev = lastErrorAlertAt.get(jobName) ?? 0;
-  // Rate-limit to once every 15 minutes per job so we notify without spamming
-  if (now - prev < 15 * 60 * 1000) return;
-  lastErrorAlertAt.set(jobName, now);
-
   const reason = err instanceof Error ? err.message : String(err);
+  const isInvalidGrant = /invalid_grant/i.test(reason);
+  const alertKey = isInvalidGrant ? "google_invalid_grant" : jobName;
+  const cooldownMs = isInvalidGrant ? 12 * 60 * 60 * 1000 : 15 * 60 * 1000;
+
+  const now = Date.now();
+  const prev = lastErrorAlertAt.get(alertKey) ?? 0;
+  if (now - prev < cooldownMs) return;
+  lastErrorAlertAt.set(alertKey, now);
+
+  const message = isInvalidGrant
+    ? "⚠️ **Google OAuth Token Expired (`invalid_grant`):** Gmail & Calendar paused. Run `npm run auth:google`, update `GOOGLE_TOKENS_JSON` on Render, and set Google Cloud OAuth Consent Screen to **In Production** so tokens don't expire every 7 days."
+    : `⚠️ **Background Error (${jobName}):** ${reason.slice(0, 220)}`;
+
   if (config.telegramBotToken && config.telegramOwnerId) {
-    await sendTelegramMessage(
-      config.telegramOwnerId,
-      `⚠️ **Background Error (${jobName}):** ${reason.slice(0, 220)}`
-    ).catch(() => {});
+    await sendTelegramMessage(config.telegramOwnerId, message).catch(() => {});
   }
 }
 
